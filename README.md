@@ -54,6 +54,24 @@ sea-oracle update     # fetch the files that changed on Hugging Face
 sea-oracle seed       # upload the downloaded builds to other peers
 ```
 
+## Torrents
+
+The torrents come from [Pirate Face](https://pirateface.co), a torrent index
+for model repos. `sea-oracle` is an independent project and only asks the
+index for torrents.
+
+- `download` asks the index about each selected repo that has an Apache-2.0
+  or MIT licence and is not gated, and uses a torrent that has a seeder.
+  Every other file comes from Hugging Face.
+- A file from a torrent gets its name only when it has the SHA-256 of the
+  catalogue, as a file from Hugging Face does.
+- The index and the peers of a torrent see your address. `--no-torrent` uses
+  Hugging Face only.
+- `seed` uploads your downloaded builds to the peers of the same torrents.
+
+[Torrent mirrors](docs/download.md#torrent-mirrors) and
+[`seed`](docs/seed.md) have the details.
+
 ## Documentation
 
 | Page | Content |
