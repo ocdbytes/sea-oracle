@@ -10,7 +10,8 @@ rule of models.md 11.9, and measures the lookup table of every GGUF build
 from the file headers (see tools/gguf.py). It records the commit of the repo
 and the path, size and SHA-256 of every file of a build, so that a download
 can be pinned to that commit and checked. models.md 11.11 specifies the
-columns. The script needs `curl` and makes anonymous requests only.
+columns. The script needs `curl` and makes anonymous requests only. When a
+request fails, the run stops and neither file is changed.
 """
 import csv
 import json
@@ -19,6 +20,7 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gguf  # noqa: E402
@@ -44,12 +46,14 @@ def files_of(repo):
     stored with Git LFS, because the Hub publishes no SHA-256 for it.
     """
     out = subprocess.run(
-        ["curl", "-s", "-f", "-m", "60", f"https://huggingface.co/api/models/{repo}?blobs=true"],
+        ["curl", "-s", "-g", "-f", "-m", "60", f"https://huggingface.co/api/models/{repo}?blobs=true"],
         capture_output=True,
     )
     if out.returncode != 0:
         raise SystemExit(f"cannot list the files of {repo}")
     data = json.loads(out.stdout)
+    if not data.get("sha"):
+        raise SystemExit(f"the file list of {repo} names no commit")
     files = [
         {
             "name": s["rfilename"],
@@ -59,7 +63,7 @@ def files_of(repo):
         }
         for s in data.get("siblings", [])
     ]
-    return files, " ".join(data.get("tags", [])).lower(), data.get("sha") or ""
+    return files, " ".join(data.get("tags", [])).lower(), data["sha"]
 
 
 def builds_of(files):
@@ -67,11 +71,14 @@ def builds_of(files):
     groups = {}
     for f in files:
         base = f["name"].split("/")[-1]
-        if not base.endswith(".gguf") or f["size"] < 2 * GIB:
+        if not base.endswith(".gguf"):
             continue
         if re.match(r"(mmproj|mtp)", base, re.I) or re.search(r"draft|patch|engram", base, re.I):
             continue
         groups.setdefault(SHARD.sub("", f["name"]), []).append(f)
+    # The minimum is for a group and not for a file: the first shard of a
+    # split build can hold only metadata and be a few MiB large.
+    groups = {path: group for path, group in groups.items() if sum(f["size"] for f in group) >= 2 * GIB}
     if len(groups) <= 1:
         return {"whole repo": files}
     best = {}
@@ -80,10 +87,15 @@ def builds_of(files):
     return best
 
 
-def table_bytes(repo, f, cache):
-    """Returns the size of the lookup table in one GGUF file, or None if unreadable."""
+def table_bytes(repo, revision, f, cache):
+    """Returns the size of the lookup table in one GGUF file at a commit.
+
+    Returns None when the Hub refuses access to the file with 401 or 403, or
+    the file is not a valid GGUF file. Any other failure of a request raises
+    gguf.FetchError.
+    """
     if f["hash"] not in cache:
-        url = f"https://huggingface.co/{repo}/resolve/main/{f['name']}"
+        url = f"https://huggingface.co/{repo}/resolve/{revision}/{quote(f['name'])}"
         try:
             _, tensors = gguf.read_header(url, f["size"])
             cache[f["hash"]] = sum(
@@ -94,9 +106,17 @@ def table_bytes(repo, f, cache):
     return cache[f["hash"]]
 
 
-def measure(repo, files, cache):
-    """Returns the table size of a build in bytes, or None if a header is unreadable."""
-    sizes = [table_bytes(repo, f, cache) for f in files if f["name"].endswith(".gguf") and f["size"] >= 2**20]
+def measure(repo, revision, files, cache):
+    """Returns the table size of a build in bytes, or None if a header is unreadable.
+
+    Every GGUF file of the build is read, because each shard of a split build
+    lists only its own tensors.
+    """
+    sizes = [
+        table_bytes(repo, revision, f, cache)
+        for f in files
+        if f["name"].endswith(".gguf") and f["size"] >= 2**20
+    ]
     return None if any(s is None for s in sizes) else sum(sizes)
 
 
@@ -112,7 +132,7 @@ def rows_of(repo, cache):
     # The smallest build is read first. A repo holds one model, so when its
     # smallest build has no table, no other build has one either.
     order = sorted(builds, key=lambda name: sum(f["size"] for f in builds[name]))
-    probe = measure(repo, builds[order[0]], cache) if has_gguf else None
+    probe = measure(repo, revision, builds[order[0]], cache) if has_gguf else None
     for name in order:
         group = builds[name]
         gguf_build = any(f["name"].endswith(".gguf") for f in group)
@@ -129,7 +149,7 @@ def rows_of(repo, cache):
         elif probe == 0:
             table, basis = 0, "no table in gguf header"
         else:
-            table = probe if name == order[0] else measure(repo, group, cache)
+            table = probe if name == order[0] else measure(repo, revision, group, cache)
             basis = "gguf header" if table is not None else "header not readable"
         rows.append({
             "model": repo,
@@ -153,14 +173,21 @@ def main():
         raise SystemExit(f"not in data/models.csv: {', '.join(unknown)}")
 
     cache = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        fresh = [row for rows in pool.map(lambda repo: rows_of(repo, cache), wanted) for row in rows]
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fresh = [row for rows in pool.map(lambda repo: rows_of(repo, cache), wanted) for row in rows]
+    except gguf.FetchError as error:
+        raise SystemExit(f"{error}\nNothing was written. Run the command again.") from None
 
     kept, kept_files = [], []
     if sys.argv[1:] and os.path.exists(BUILDS):
         kept = [r for r in csv.DictReader(open(BUILDS, newline="")) if r["model"] not in wanted]
     if sys.argv[1:] and os.path.exists(FILES):
         kept_files = [r for r in csv.DictReader(open(FILES, newline="")) if r["model"] not in wanted]
+    for repo in sorted({r["model"] for r in kept + kept_files} - set(family)):
+        print(f"dropped the rows of {repo}, which is not in data/models.csv")
+    kept = [r for r in kept if r["model"] in family]
+    kept_files = [r for r in kept_files if r["model"] in family]
 
     # A header that cannot be read (a gated repo) takes the smallest table
     # measured in the same family. The real table is that size or larger.
@@ -202,16 +229,18 @@ def main():
 
     position = {m["model"]: i for i, m in enumerate(models)}
     out.sort(key=lambda r: (position[r["model"]], float(r["build_gib"])))
-    with open(BUILDS, "w", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=FIELDS)
-        writer.writeheader()
-        writer.writerows(out)
     order = {(r["model"], r["build_file"]): i for i, r in enumerate(out)}
     file_rows.sort(key=lambda r: (order[(r["model"], r["build_file"])], r["path"]))
-    with open(FILES, "w", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=FILE_FIELDS)
-        writer.writeheader()
-        writer.writerows(file_rows)
+    # Both files are written in full before either one is replaced, so that
+    # an interrupt does not leave one new file beside one old file.
+    written = ((BUILDS, FIELDS, out), (FILES, FILE_FIELDS, file_rows))
+    for path, fields, rows in written:
+        with open(path + ".part", "w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+    for path, _, _ in written:
+        os.replace(path + ".part", path)
     counts = {}
     for row in out:
         counts[row["table_basis"]] = counts.get(row["table_basis"], 0) + 1

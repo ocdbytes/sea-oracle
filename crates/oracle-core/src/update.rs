@@ -122,7 +122,7 @@ pub fn listings(repos: &[&str]) -> Vec<Result<Listing, Unreachable>> {
     // parallel, with one output file per repo, when a location holds so many
     // repos that the wait matters.
     let mut config = format!(
-        "silent\nconnect-timeout = {CONNECT_LIMIT}\nmax-time = {TIME_LIMIT}\n\
+        "silent\nlocation\nconnect-timeout = {CONNECT_LIMIT}\nmax-time = {TIME_LIMIT}\n\
          write-out = \"\\n%{{http_code}} {MARK}\\n\"\n"
     );
     for repo in repos {
@@ -202,6 +202,54 @@ impl Change {
     pub fn bytes_after(&self) -> u64 {
         self.new_bytes.or(self.old_bytes).unwrap_or(0)
     }
+}
+
+/// The state of one downloaded build, compared with Hugging Face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Status {
+    /// Every file is the one on Hugging Face.
+    UpToDate,
+    /// At least one file has to be fetched.
+    Changed,
+    /// Nothing has to be fetched, and at least one file is not on disk.
+    Incomplete,
+    /// Nothing has to be fetched, and at least one file left the repo.
+    RemovedUpstream,
+}
+
+impl Status {
+    /// Returns the state of the build whose files `changes` holds, as
+    /// [`compare`] returned them.
+    #[must_use]
+    pub fn of(changes: &[Change]) -> Self {
+        if changes.iter().any(|change| change.transfer().is_some()) {
+            Self::Changed
+        } else if changes.iter().any(|change| change.kind() == Kind::Missing) {
+            Self::Incomplete
+        } else if changes.iter().any(|change| change.kind() == Kind::Removed) {
+            Self::RemovedUpstream
+        } else {
+            Self::UpToDate
+        }
+    }
+}
+
+/// Returns the free space that an update needs at most, in bytes.
+///
+/// `files` holds, for each file that is fetched and in the order of the
+/// fetches, its new size and the size of the file that it replaces, which
+/// is 0 for a new file. A new file is fetched next to the old one and then
+/// takes its place, so the space of an old file is free again before the
+/// next file is fetched.
+#[must_use]
+pub fn space_needed(files: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+    let (mut held, mut most) = (0i128, 0i128);
+    for (new, old) in files {
+        most = most.max(held + i128::from(new));
+        held += i128::from(new) - i128::from(old);
+    }
+    u64::try_from(most).unwrap_or(u64::MAX)
 }
 
 /// Returns `path` without the shard suffix of a GGUF file, such as
@@ -399,6 +447,20 @@ mod tests {
         // An answer without a file list is not a listing.
         assert_eq!(Listing::parse("{\"error\":\"Repository not found\"}"), None);
         assert_eq!(Listing::parse("<html>429</html>"), None);
+    }
+
+    #[test]
+    fn an_update_needs_room_for_one_new_file_beside_the_old_ones() {
+        assert_eq!(space_needed([]), 0);
+        // Each new file is fetched beside its old file, which it replaces.
+        assert_eq!(space_needed([(20, 20), (20, 20), (20, 20)]), 20);
+        // The first file grows by 5, which the second file finds taken.
+        assert_eq!(space_needed([(25, 20), (20, 20)]), 25);
+        // The first file shrinks by 15, which the second file can use.
+        assert_eq!(space_needed([(5, 20), (30, 0)]), 15);
+        // New files replace nothing.
+        assert_eq!(space_needed([(10, 0), (10, 0)]), 20);
+        assert_eq!(space_needed([(u64::MAX, 0), (u64::MAX, 0)]), u64::MAX);
     }
 
     #[test]

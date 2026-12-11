@@ -39,8 +39,9 @@ uploaded, and the lines above.
 | `q` or Ctrl-C | Stop seeding. |
 | `d` | Detach: close the screen and go on seeding. The state is then shown on one line, as with `--plain`, and Ctrl-C stops the command. |
 
-`--plain` shows no screen. There is also none when the output is not a
-terminal, and in a window of less than 50 columns or 14 rows. To seed after
+`--plain` shows no screen. There is also none when the output or the input
+is not a terminal, when `TERM` is `dumb`, and in a window of less than 50
+columns or 14 rows. To seed after
 the terminal is closed, start the command in a tool such as `tmux` or with
 `nohup`: detaching only closes the screen, and the command stays in the
 terminal.
@@ -53,7 +54,7 @@ terminal.
 - Never a gated repo.
 - Only a file that the torrent of its repo holds, with the same path and
   size, and that passes the check of the torrent. A torrent with a file that
-  does not match is not seeded, and the command says so.
+  does not match is not seeded, and the command says so when it ends.
 - A repo without a torrent file in the location needs a peer online: the
   index gives a magnet link, so the file list comes from a peer. A torrent
   whose peers give no file list in 30 seconds is not seeded, and the command

@@ -18,14 +18,18 @@
 
 use std::error::Error;
 use std::fmt;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
-use crate::catalogue::{Build, CatalogueError, Model};
+use crate::catalogue::{Build, Catalogue, CatalogueError, Model};
 use crate::csv;
 use crate::download::{self, DownloadError, Transfer};
 
 /// The name of the record inside a download location.
 pub const FILE: &str = "installed.csv";
+/// The name of the file inside a download location that a command locks
+/// while it writes to the location.
+const LOCK_FILE: &str = ".lock";
 const VERSION: &str = "# sea-oracle installed builds, version 1";
 const COLUMNS: [&str; 6] = ["model", "build_file", "revision", "path", "bytes", "sha256"];
 
@@ -44,6 +48,8 @@ pub enum RecordError {
     Outdated,
     /// The file is not a record.
     Malformed(CatalogueError),
+    /// Another command is writing to the location.
+    Locked,
 }
 
 impl fmt::Display for RecordError {
@@ -54,6 +60,10 @@ impl fmt::Display for RecordError {
                 f.write_str("the record of downloaded builds was written by another version")
             }
             Self::Malformed(_) => f.write_str("the record of downloaded builds is malformed"),
+            Self::Locked => f.write_str(
+                "another sea-oracle command is writing to this location; \
+                 wait until it ends, or use another location",
+            ),
         }
     }
 }
@@ -63,7 +73,7 @@ impl Error for RecordError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Malformed(source) => Some(source),
-            Self::Outdated => None,
+            Self::Outdated | Self::Locked => None,
         }
     }
 }
@@ -125,6 +135,64 @@ impl InstalledFile {
     }
 }
 
+/// The lock of a download location, held until the value is dropped.
+#[derive(Debug)]
+#[must_use = "the location is locked only while the value lives"]
+pub struct Lock {
+    _file: Option<File>,
+}
+
+/// Locks the download location `root` for a command that writes to it, and
+/// creates the folder. On a file system without locks, the location is used
+/// without one.
+///
+/// # Errors
+///
+/// Returns [`RecordError::Locked`] when another command holds the lock, and
+/// [`RecordError::Io`] when the lock file cannot be made.
+pub fn lock(root: &Path) -> Result<Lock, RecordError> {
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| RecordError::Io { path, source }
+    };
+    std::fs::create_dir_all(root).map_err(io(root))?;
+    let path = root.join(LOCK_FILE);
+    let file = File::create(&path).map_err(io(&path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Lock { _file: Some(file) }),
+        Err(TryLockError::WouldBlock) => Err(RecordError::Locked),
+        Err(TryLockError::Error(_)) => Ok(Lock { _file: None }),
+    }
+}
+
+/// The files of a location that can be seeded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seedable {
+    repos: Vec<(String, Vec<Transfer>)>,
+    refused: usize,
+    unknown: usize,
+}
+
+impl Seedable {
+    /// Returns each repo with its files to seed. A repo has one torrent, so
+    /// the files of its builds are put together.
+    pub fn repos(&self) -> &[(String, Vec<Transfer>)] {
+        &self.repos
+    }
+
+    /// Returns the number of recorded builds that are not seeded because
+    /// their repo is gated, or its licence is not Apache-2.0 or MIT.
+    pub fn refused(&self) -> usize {
+        self.refused
+    }
+
+    /// Returns the number of recorded builds that are not seeded because
+    /// the catalogue of this version does not hold their repo.
+    pub fn unknown(&self) -> usize {
+        self.unknown
+    }
+}
+
 /// The downloaded files of one location.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Installed {
@@ -159,6 +227,55 @@ impl Installed {
             }
         }
         builds
+    }
+
+    /// Returns the files of the location `root` that `seed` uploads: the
+    /// recorded files that are on disk and that a torrent may deliver
+    /// ([`Transfer::is_for_torrent`]), of the repos of `catalogue` that
+    /// allow a torrent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DownloadError::UnsafePath`] when a path of the record
+    /// could leave `root`.
+    pub fn seedable(&self, catalogue: &Catalogue, root: &Path) -> Result<Seedable, DownloadError> {
+        let mut found = Seedable::default();
+        for files in self.builds() {
+            // A build of the record is never empty.
+            let Some(&first) = files.first() else {
+                continue;
+            };
+            match catalogue.model(first.model()) {
+                None => {
+                    found.unknown += 1;
+                    continue;
+                }
+                Some(model) if !model.allows_torrent() => {
+                    found.refused += 1;
+                    continue;
+                }
+                Some(_) => {}
+            }
+            let mut on_disk = Vec::new();
+            for file in files {
+                let transfer = file.transfer(root)?;
+                if transfer.is_for_torrent() && transfer.is_present() {
+                    on_disk.push(transfer);
+                }
+            }
+            let repo = found
+                .repos
+                .iter_mut()
+                .find(|(repo, _)| repo == first.model());
+            match repo {
+                Some((_, files)) => files.extend(on_disk),
+                None if !on_disk.is_empty() => {
+                    found.repos.push((first.model().to_owned(), on_disk));
+                }
+                None => {}
+            }
+        }
+        Ok(found)
     }
 
     /// Returns the transfers of the files of one build of `model` into the
@@ -288,6 +405,9 @@ impl Installed {
 
     /// Writes the record into the location `root` and creates the folder.
     ///
+    /// The record is written to a second file that then takes its name, so
+    /// that a command that is stopped leaves the record as it was.
+    ///
     /// # Errors
     ///
     /// Returns [`RecordError::Io`] when the folder or the file cannot be
@@ -299,7 +419,7 @@ impl Installed {
         };
         std::fs::create_dir_all(root).map_err(io(root))?;
         let path = root.join(FILE);
-        std::fs::write(&path, self.to_csv()).map_err(io(&path))
+        crate::write_atomic(&path, self.to_csv().as_bytes()).map_err(io(&path))
     }
 
     /// Reads the record of the location `root`.
@@ -487,5 +607,80 @@ mod tests {
         let escaping = Installed::parse(&text).unwrap();
         let transfer = escaping.files()[0].transfer(Path::new("/models"));
         assert!(matches!(transfer, Err(DownloadError::UnsafePath { .. })));
+        let text = format!("{VERSION}\n{}\na/b,x,r,p\x1b[2K,1,\n", COLUMNS.join(","));
+        assert!(matches!(
+            Installed::parse(&text),
+            Err(RecordError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_location_is_locked_by_one_command_at_a_time() {
+        let root = fixtures::temp("lock");
+        let _ = std::fs::remove_dir_all(&root);
+        let first = lock(&root).unwrap();
+        let second = lock(&root);
+        drop(first);
+        // A program that another test starts at this moment holds a copy of
+        // the lock file until it runs, so the lock is asked for again.
+        let third = (0..200).any(|_| {
+            let free = lock(&root).is_ok();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            free
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(matches!(second, Err(RecordError::Locked)));
+        assert!(third);
+    }
+
+    #[test]
+    fn the_large_files_on_disk_of_repos_that_allow_a_torrent_are_seeded() {
+        const LARGE: u64 = download::SMALL_FILE;
+        let models = "model,license,notes,family,arch,essential,credibility,likes,category,\
+                      one_build_file\n\
+                      open/one,apache-2.0,,f,moe,,high,1,stock,a.gguf\n\
+                      shut/two,apache-2.0,gated,f,moe,,high,1,stock,a.gguf\n\
+                      free/three,other,,f,moe,,high,1,stock,a.gguf\n";
+        let builds = format!(
+            "{}open/one,a.gguf,gguf,1,0,r\nopen/one,b.gguf,gguf,1,0,r\n\
+             shut/two,a.gguf,gguf,1,0,r\nfree/three,a.gguf,gguf,1,0,r\n",
+            fixtures::BUILDS
+        );
+        let catalogue =
+            Catalogue::from_csv(models, &builds, "engine\n", fixtures::SUPPORT).unwrap();
+        let root = fixtures::temp("seedable");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut installed = Installed::default();
+        let mut add = |repo: &str, build: &str, path: &str, bytes: u64, sha256, on_disk: bool| {
+            let transfer = Transfer::new(repo, "r", path, bytes, sha256, &root).unwrap();
+            if on_disk {
+                std::fs::create_dir_all(transfer.target().parent().unwrap()).unwrap();
+                let file = std::fs::File::create(transfer.target()).unwrap();
+                file.set_len(bytes).unwrap();
+            }
+            installed.record(repo, build, &[transfer]).unwrap();
+        };
+        add("open/one", "a.gguf", "a.gguf", LARGE, Some(ABC), true);
+        add("open/one", "a.gguf", "a.json", 3, Some(ABC), true);
+        add("open/one", "a.gguf", "gone.gguf", LARGE, Some(ABC), false);
+        add("open/one", "b.gguf", "b.gguf", LARGE + 1, Some(ABC), true);
+        add("shut/two", "a.gguf", "a.gguf", LARGE, Some(ABC), true);
+        add("free/three", "a.gguf", "a.gguf", LARGE, Some(ABC), true);
+        add("left/four", "a.gguf", "a.gguf", LARGE, Some(ABC), true);
+        let found = installed.seedable(&catalogue, &root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let repos: Vec<(&str, Vec<&str>)> = found
+            .repos()
+            .iter()
+            .map(|(repo, files)| (repo.as_str(), files.iter().map(Transfer::path).collect()))
+            .collect();
+        assert_eq!(repos, [("open/one", vec!["a.gguf", "b.gguf"])]);
+        // A gated repo and a licence that is not Apache-2.0 or MIT, and a
+        // repo that the catalogue does not hold.
+        assert_eq!((found.refused(), found.unknown()), (2, 1));
     }
 }

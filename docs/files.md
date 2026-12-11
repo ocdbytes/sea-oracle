@@ -8,8 +8,10 @@
 | `~/.sea-oracle/models/` | The default download location |
 | `sea-oracle/models/` on an attached disk | The download location of `--disk` |
 | `installed.csv` in a download location | The record of the files that `download` and `update` put there, each with its commit, size and SHA-256 |
-| `.torrents/` in a download location | The data of torrents that are not complete. `download` removes it when the files are complete. |
+| `.torrents/publisher/model/` in a download location | The data of a torrent of a repo that is not complete. `download` removes it when the files of the build are complete. |
+| `.lock` in a download location | An empty file that `download` and `update` lock while they write to the location, so that only one of them does. It stays there and can be deleted when no command runs. |
 | `publisher/model.torrent` in a download location | The file list of the torrent of a repo, written by `download` and `seed`. `seed` reads it in place of an answer from the index and from peers. |
+| A file ending in `.part` | Data that is not complete yet: a file that is being downloaded, or one of the files above while it is written. The file gets its name when it is complete, and the next run continues or replaces what a stopped command left. |
 
 Set the environment variable `SEA_ORACLE_HOME` to use another folder than
 `~/.sea-oracle`.

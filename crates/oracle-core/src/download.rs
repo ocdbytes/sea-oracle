@@ -31,13 +31,13 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::Gib;
-use crate::catalogue::{Build, Catalogue, Category, Model, UnknownValueError};
+use crate::catalogue::{Build, Catalogue, Category, Model, UnknownValueError, named};
 use crate::fit::Fit;
 use crate::store::{SavedBuild, SavedList};
 use crate::torrent;
@@ -58,6 +58,19 @@ const TOGETHER: usize = 8;
 
 /// The time between two reports of [`Progress::Received`].
 const POLL: Duration = Duration::from_millis(250);
+
+/// How long the files that `curl` fetches may get no byte before `curl` is
+/// stopped. `curl` has no such limit of its own.
+const HTTP_STALL: Duration = Duration::from_secs(120);
+
+/// The oldest version of `curl` that the downloads work with: 7.75. `curl`
+/// has `--parallel` since 7.66 and the `exitcode` value of `--write-out`
+/// since 7.75 (curl manual).
+const CURL_NEEDED: (u32, u32) = (7, 75);
+
+/// The folder of a download location that holds the data of torrents that
+/// are not complete.
+const TORRENT_FOLDER: &str = ".torrents";
 
 /// What the user wants the models for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,10 +118,7 @@ impl FromStr for UseCase {
     ///
     /// Returns an error for any other text.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|usecase| usecase.name() == text)
-            .ok_or_else(|| UnknownValueError::new(text))
+        named(Self::ALL, Self::name, text)
     }
 }
 
@@ -236,9 +246,10 @@ pub fn preselect(candidates: &[Candidate<'_>], preset: Preset, usecase: UseCase)
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DownloadError {
-    /// A file path of the catalogue would leave the download folder.
+    /// A file path or a repo id would leave the download folder, or holds a
+    /// control character.
     UnsafePath {
-        /// The path as written in the catalogue.
+        /// The path as it was given.
         path: String,
     },
     /// A file or folder operation failed.
@@ -305,13 +316,45 @@ pub enum DownloadError {
         /// The seconds without new data.
         seconds: u64,
     },
+    /// The files that `curl` was fetching got no byte for some time, and
+    /// `curl` was stopped. The partial data is kept.
+    Stalled {
+        /// The address that was requested.
+        url: String,
+        /// The seconds without new data.
+        seconds: u64,
+    },
+    /// The `curl` of the machine is older than the downloads need.
+    CurlTooOld {
+        /// The version that was found, such as `7.68.0`.
+        version: String,
+    },
+}
+
+/// Returns what an exit code of `curl` means, for the codes that a download
+/// meets most often (curl manual, "EXIT CODES").
+fn curl_reason(code: i32) -> Option<&'static str> {
+    Some(match code {
+        6 => "the host name was not found",
+        7 => "no connection to the host",
+        18 => "the transfer ended before the file was complete",
+        23 => "the file could not be written; is the disk full?",
+        28 => "time-out",
+        35 | 60 => "the TLS connection failed",
+        56 => "the connection was lost",
+        _ => return None,
+    })
 }
 
 impl fmt::Display for DownloadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsafePath { path } => {
-                write!(f, "the file path `{path}` would leave the download folder")
+                write!(
+                    f,
+                    "the file path {path:?} cannot be used: it would leave the download \
+                     folder, or it holds a control character"
+                )
             }
             Self::Io { path, .. } => write!(f, "cannot use {}", path.display()),
             Self::CurlMissing(_) => f.write_str("cannot start `curl`; is it installed?"),
@@ -336,7 +379,10 @@ impl fmt::Display for DownloadError {
                 }
             }
             Self::Curl { url, code } => match code {
-                Some(code) => write!(f, "curl failed with exit code {code} for {url}"),
+                Some(code) => {
+                    let reason = curl_reason(*code).map_or_else(String::new, |r| format!(" ({r})"));
+                    write!(f, "curl failed with exit code {code}{reason} for {url}")
+                }
                 None => write!(f, "curl was interrupted for {url}"),
             },
             Self::SizeMismatch {
@@ -369,6 +415,16 @@ impl fmt::Display for DownloadError {
                 path.display()
             ),
             Self::Torrent { reason } => write!(f, "the torrent could not be used: {reason}"),
+            Self::Stalled { url, seconds } => write!(
+                f,
+                "no data arrived for {seconds} seconds for {url}; the transfer was stopped, \
+                 and the next run continues it"
+            ),
+            Self::CurlTooOld { version } => write!(
+                f,
+                "curl {version} is too old: version {}.{} or newer is needed",
+                CURL_NEEDED.0, CURL_NEEDED.1
+            ),
             Self::TorrentStalled { seconds } => {
                 write!(f, "the torrent delivered no data for {seconds} seconds")
             }
@@ -489,6 +545,20 @@ impl Transfer {
     pub fn is_present(&self) -> bool {
         std::fs::metadata(&self.target).is_ok_and(|meta| meta.len() == self.bytes)
     }
+
+    /// Returns the size of the file that is at the target now, or 0 when
+    /// none is there. An update replaces this file.
+    pub fn bytes_in_place(&self) -> u64 {
+        size_of(&self.target)
+    }
+
+    /// Returns the bytes of partial data that an earlier run left for the
+    /// file, which the next run continues. Partial data that is larger than
+    /// the file is not continued, and counts as 0.
+    pub fn partial_bytes(&self) -> u64 {
+        let bytes = size_of(&part_of(&self.target));
+        if bytes > self.bytes { 0 } else { bytes }
+    }
 }
 
 pub(crate) fn encode_segment(segment: &str) -> String {
@@ -507,13 +577,17 @@ pub(crate) fn encode_segment(segment: &str) -> String {
 /// folder it is joined to.
 ///
 /// The paths come from the file lists of other people's repos, so a path
-/// with `..`, a root or a drive prefix is refused.
+/// with `..`, a root or a drive prefix is refused. A path with a control
+/// character, such as a line break, is refused too: the path is written
+/// into the config of `curl`, where a line break starts a new option, and
+/// into the record, where it starts a new row.
 fn safe_relative(path: &str) -> Option<PathBuf> {
     let relative = Path::new(path);
     let plain = relative
         .components()
         .all(|part| matches!(part, Component::Normal(_)));
-    (plain && !path.is_empty() && !path.contains('\\')).then(|| relative.to_owned())
+    let clean = !path.contains('\\') && !path.chars().any(char::is_control);
+    (plain && clean && !path.is_empty()).then(|| relative.to_owned())
 }
 
 /// Returns the torrent file of the repo `repo` in the download location
@@ -638,15 +712,45 @@ impl fmt::Debug for Token {
 }
 
 /// Quotes `text` as a value in a `curl` config file.
+///
+/// `curl` reads its config line by line, so a line break in a value would
+/// end the value and start another option. Inside double quotes, `curl`
+/// reads the sequences `\\`, `\"`, `\t`, `\n`, `\r` and `\v` (curl manual,
+/// `--config`). A backslash, a quote and the three white-space characters
+/// are written as these sequences.
 pub(crate) fn quoted(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut value = String::with_capacity(text.len() + 2);
+    value.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => value.push_str("\\\\"),
+            '"' => value.push_str("\\\""),
+            '\n' => value.push_str("\\n"),
+            '\r' => value.push_str("\\r"),
+            '\t' => value.push_str("\\t"),
+            other => value.push(other),
+        }
+    }
+    value.push('"');
+    value
+}
+
+/// Returns the `curl` config lines that fetch the address `url` into the
+/// file `output`.
+pub(crate) fn request(url: &str, output: &Path) -> String {
+    format!(
+        "url = {}\noutput = {}\n",
+        quoted(url),
+        quoted(&output.to_string_lossy())
+    )
 }
 
 /// Starts `curl` with `config` on its standard input and its standard
 /// output in a pipe.
 fn spawn_curl(config: &str) -> Result<Child, DownloadError> {
+    // `-q` first: `curl` then does not read `~/.curlrc`, whose options could change the output parsed here.
     let mut child = Command::new("curl")
-        .args(["--config", "-"])
+        .args(["-q", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -827,22 +931,44 @@ fn reports(stdout: &str) -> Vec<(PathBuf, Report)> {
 /// The HTTP status is looked at before the exit code: with several files
 /// at a time, `curl` reports a refused file with an exit code that does not
 /// name the HTTP error.
-fn refusal(url: &str, (status, exit): Report) -> Result<(), DownloadError> {
+///
+/// `stalled` says that `curl` was stopped because no byte arrived. A file
+/// without a report was then still being fetched.
+fn refusal(url: &str, (status, exit): Report, stalled: bool) -> Result<(), DownloadError> {
     let url = url.to_owned();
     match (status, exit) {
         (Some(status), _) if status >= 400 => Err(DownloadError::Http { url, status }),
         (_, Some(0)) => Ok(()),
+        (None, None) if stalled => Err(DownloadError::Stalled {
+            url,
+            seconds: HTTP_STALL.as_secs(),
+        }),
         (_, code) => Err(DownloadError::Curl { url, code }),
     }
+}
+
+/// Returns what `curl` reported for the output file `part`.
+///
+/// Without a line for the file, the exit code `exit` of `curl` is the
+/// report.
+fn report_of(reported: &[(PathBuf, Report)], part: &Path, exit: Option<i32>) -> Report {
+    reported
+        .iter()
+        .find(|(path, _)| path == part)
+        .map_or((None, exit), |(_, report)| *report)
 }
 
 /// Runs `curl` with `config` on standard input and calls `tick` about four
 /// times a second while it runs. Returns what `curl` wrote to standard
 /// output and its exit code.
+///
+/// `tick` returns the bytes that the files of the run have on disk. When
+/// that number does not grow for `limit`, `curl` is stopped.
 fn curl_watched(
     config: &str,
-    mut tick: impl FnMut(),
-) -> Result<(String, Option<i32>), DownloadError> {
+    limit: Duration,
+    mut tick: impl FnMut() -> u64,
+) -> Result<Run, DownloadError> {
     let mut child = spawn_curl(config)?;
     // A thread reads the output of curl, so that a full pipe cannot stop
     // curl while this function waits for it.
@@ -856,16 +982,37 @@ fn curl_watched(
         }
         text
     });
+    let (mut most, mut since, mut stalled) = (0, Instant::now(), false);
     let status = loop {
         match child.try_wait().map_err(DownloadError::CurlMissing)? {
             Some(status) => break status,
             None => {
-                tick();
+                let bytes = tick();
+                if bytes > most {
+                    most = bytes;
+                    since = Instant::now();
+                } else if !stalled && since.elapsed() >= limit {
+                    stalled = child.kill().is_ok();
+                }
                 std::thread::sleep(POLL);
             }
         }
     };
-    Ok((reader.join().unwrap_or_default(), status.code()))
+    Ok(Run {
+        stdout: reader.join().unwrap_or_default(),
+        exit: status.code(),
+        stalled,
+    })
+}
+
+/// How a run of `curl` ended.
+struct Run {
+    /// What `curl` wrote to standard output.
+    stdout: String,
+    /// The exit code, when `curl` ended by itself.
+    exit: Option<i32>,
+    /// True when `curl` was stopped because no byte arrived.
+    stalled: bool,
 }
 
 /// Gives the complete data in `part` the name of the file of `transfer`.
@@ -889,30 +1036,47 @@ fn accept(
     }
     if let Some(expected) = transfer.sha256() {
         on_progress(Progress::Checking);
-        let found = sha256_of_file(part).map_err(io(part))?;
-        if !found.eq_ignore_ascii_case(expected) {
-            // Data with a wrong hash must not get the name of the file, and
-            // cannot be continued.
-            std::fs::remove_file(part).map_err(io(part))?;
-            return Err(DownloadError::HashMismatch {
+        verify_hash(part, expected, sha256_of_file, |found| {
+            DownloadError::HashMismatch {
                 path: target.to_owned(),
                 expected: expected.to_owned(),
                 found,
-            });
-        }
+            }
+        })?;
     }
     if let Some(expected) = transfer.git_blob.as_deref() {
-        let found = git_blob_id(part).map_err(io(part))?;
-        if !found.eq_ignore_ascii_case(expected) {
-            std::fs::remove_file(part).map_err(io(part))?;
-            return Err(DownloadError::BlobMismatch {
+        verify_hash(part, expected, git_blob_id, |found| {
+            DownloadError::BlobMismatch {
                 path: target.to_owned(),
                 expected: expected.to_owned(),
                 found,
-            });
-        }
+            }
+        })?;
     }
+    // Synced before the rename: after a power cut the name must not stand for missing data.
+    std::fs::File::open(part)
+        .and_then(|file| file.sync_all())
+        .map_err(io(part))?;
     std::fs::rename(part, target).map_err(io(target))
+}
+
+/// Compares the hash of the data in `part` with `expected`.
+///
+/// `hash` computes the hash. Data with another hash is removed, because it
+/// must not get the name of the file and cannot be continued. `mismatch`
+/// then makes the error from the hash that was found.
+fn verify_hash(
+    part: &Path,
+    expected: &str,
+    hash: fn(&Path) -> std::io::Result<String>,
+    mismatch: impl FnOnce(String) -> DownloadError,
+) -> Result<(), DownloadError> {
+    let found = hash(part).map_err(io(part))?;
+    if found.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    std::fs::remove_file(part).map_err(io(part))?;
+    Err(mismatch(found))
 }
 
 /// Creates the folder of the file of `transfer` and returns the path of its
@@ -920,6 +1084,10 @@ fn accept(
 ///
 /// A file of 0 bytes has no data to fetch, so its partial file is created
 /// here and is complete. `curl` is then not run for it.
+///
+/// A partial file that is larger than the file is removed. It is left from
+/// a transfer of another version of the file, and it cannot be continued:
+/// a request for the bytes after its end is refused, with HTTP 416.
 fn prepare(transfer: &Transfer) -> Result<PathBuf, DownloadError> {
     let target = transfer.target();
     if let Some(folder) = target.parent() {
@@ -928,6 +1096,8 @@ fn prepare(transfer: &Transfer) -> Result<PathBuf, DownloadError> {
     let part = part_of(target);
     if transfer.bytes() == 0 {
         std::fs::File::create(&part).map_err(io(&part))?;
+    } else if size_of(&part) > transfer.bytes() {
+        std::fs::remove_file(&part).map_err(io(&part))?;
     }
     Ok(part)
 }
@@ -977,20 +1147,14 @@ pub fn replace(
     let part = prepare(transfer)?;
     // curl cannot continue a file that is already complete.
     if size_of(&part) != transfer.bytes() {
-        let config = format!(
-            "{}url = {}\noutput = {}\n",
-            fetch_options(token),
-            quoted(transfer.url()),
-            quoted(&part.to_string_lossy())
-        );
-        let (stdout, exit) = curl_watched(&config, || {
-            on_progress(Progress::Received(size_of(&part)));
+        let config = format!("{}{}", fetch_options(token), request(transfer.url(), &part));
+        let run = curl_watched(&config, HTTP_STALL, || {
+            let bytes = size_of(&part);
+            on_progress(Progress::Received(bytes));
+            bytes
         })?;
-        // Without a line for the file, the exit code of curl is the report.
-        let report = reports(&stdout)
-            .pop()
-            .map_or((None, exit), |(_, report)| report);
-        refusal(transfer.url(), report)?;
+        let report = report_of(&reports(&run.stdout), &part, run.exit);
+        refusal(transfer.url(), report, run.stalled)?;
     }
     accept(transfer, &part, &mut on_progress)
 }
@@ -1049,36 +1213,29 @@ pub fn fetch_all(
         .filter(|(transfer, part)| size_of(part) != transfer.bytes())
         .collect();
     let mut reported = Vec::new();
-    let mut exit = Some(0);
+    let (mut exit, mut stalled) = (Some(0), false);
     if !wanted.is_empty() {
         let mut config = format!(
             "{}parallel\nparallel-max = {TOGETHER}\n",
             fetch_options(token)
         );
         for (transfer, part) in &wanted {
-            config.push_str(&format!(
-                "url = {}\noutput = {}\n",
-                quoted(transfer.url()),
-                quoted(&part.to_string_lossy())
-            ));
+            config.push_str(&request(transfer.url(), part));
         }
-        let on_disk = || parts.iter().flatten().map(|part| size_of(part)).sum();
-        let (stdout, code) = curl_watched(&config, || on_progress(Progress::Received(on_disk())))?;
-        reported = reports(&stdout);
-        exit = code;
+        let run = curl_watched(&config, HTTP_STALL, || {
+            let bytes = parts.iter().flatten().map(|part| size_of(part)).sum();
+            on_progress(Progress::Received(bytes));
+            bytes
+        })?;
+        reported = reports(&run.stdout);
+        (exit, stalled) = (run.exit, run.stalled);
     }
 
     for ((transfer, part), slot) in transfers.iter().zip(&parts).zip(&mut slots) {
         let Some(part) = part else { continue };
         let fetched = wanted.iter().any(|(_, wanted)| *wanted == part);
         let refused = if fetched {
-            // Without a line for the file, the exit code of curl is the
-            // report.
-            let report = reported
-                .iter()
-                .find(|(path, _)| path == part)
-                .map_or((None, exit), |(_, report)| *report);
-            refusal(transfer.url(), report)
+            refusal(transfer.url(), report_of(&reported, part, exit), stalled)
         } else {
             Ok(())
         };
@@ -1224,6 +1381,146 @@ pub fn check(transfer: &Transfer) -> Result<Check, DownloadError> {
     } else {
         Check::WrongHash { found }
     })
+}
+
+/// Checks that the `curl` of the machine is new enough for the downloads.
+/// A version that cannot be read passes.
+///
+/// # Errors
+///
+/// Returns [`DownloadError::CurlMissing`] when `curl` cannot be started, and
+/// [`DownloadError::CurlTooOld`] when it is older than 7.75.
+pub fn check_curl() -> Result<(), DownloadError> {
+    let output = Command::new("curl")
+        .arg("--version")
+        .output()
+        .map_err(DownloadError::CurlMissing)?;
+    match too_old(&String::from_utf8_lossy(&output.stdout)) {
+        Some(version) => Err(DownloadError::CurlTooOld { version }),
+        None => Ok(()),
+    }
+}
+
+/// Returns the version in the output of `curl --version`, such as
+/// `curl 7.68.0 (x86_64-pc-linux-gnu) ...`, when it is older than
+/// [`CURL_NEEDED`].
+fn too_old(output: &str) -> Option<String> {
+    let version = output.split_whitespace().nth(1)?;
+    let mut numbers = version.split('.').map(|number| number.parse::<u32>().ok());
+    let found = (numbers.next()??, numbers.next()??);
+    (found < CURL_NEEDED).then(|| version.to_owned())
+}
+
+/// Returns the files of `transfers` that are fetched together with
+/// [`fetch_all`]: the files below [`SMALL_FILE`], when there are two or
+/// more. One small file is fetched like every other file.
+#[must_use]
+pub fn small(transfers: &[Transfer]) -> Vec<&Transfer> {
+    let small: Vec<&Transfer> = transfers
+        .iter()
+        .filter(|transfer| transfer.bytes() < SMALL_FILE)
+        .collect();
+    if small.len() > 1 { small } else { Vec::new() }
+}
+
+/// Returns the folder in the location `root` that holds the data of a
+/// torrent of the repo `repo` until its files are complete:
+/// `root/.torrents/publisher/name`. Another torrent of the repo continues
+/// the data that is there.
+///
+/// # Errors
+///
+/// Returns [`DownloadError::UnsafePath`] when the repo id could leave
+/// `root`.
+pub fn staging(root: &Path, repo: &str) -> Result<PathBuf, DownloadError> {
+    match safe_relative(repo) {
+        Some(repo) => Ok(root.join(TORRENT_FOLDER).join(repo)),
+        None => Err(DownloadError::UnsafePath {
+            path: repo.to_owned(),
+        }),
+    }
+}
+
+/// Removes the folder `staging` of a repo, and the folders above it in the
+/// location `root` that are then empty.
+pub fn remove_staging(root: &Path, staging: &Path) {
+    let _ = std::fs::remove_dir_all(staging);
+    if let Some(publisher) = staging.parent() {
+        // `remove_dir` removes only an empty folder.
+        let _ = std::fs::remove_dir(publisher);
+    }
+    let _ = std::fs::remove_dir(root.join(TORRENT_FOLDER));
+}
+
+/// Returns the bytes of the file of `transfer` that a torrent left in the
+/// folder `staging`: the space that the file occupies, because the client
+/// gives a file its full length before the data arrives.
+#[must_use]
+pub fn staged_bytes(staging: &Path, transfer: &Transfer) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    // `blocks` counts units of 512 bytes (POSIX, `stat`).
+    std::fs::metadata(staging.join(transfer.path()))
+        .map_or(0, |meta| (meta.blocks() * 512).min(transfer.bytes()))
+}
+
+/// Returns the bytes that a download still writes for the file of
+/// `transfer`: 0 when the file is present, and otherwise its size less the
+/// data that an earlier run left, as partial data beside the file or as
+/// data of a torrent in the folder `staging`.
+#[must_use]
+pub fn bytes_to_write(transfer: &Transfer, staging: &Path) -> u64 {
+    if transfer.is_present() {
+        return 0;
+    }
+    // Neither number is larger than the file.
+    let there = transfer
+        .partial_bytes()
+        .max(staged_bytes(staging, transfer));
+    transfer.bytes() - there
+}
+
+/// Why a location cannot take the files that a command is about to fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Obstacle {
+    /// The location has less free space than the files need.
+    TooLittleSpace {
+        /// The bytes that the files need.
+        needed: u64,
+    },
+    /// The file system of the location cannot hold some of the files,
+    /// because they are larger than its largest file.
+    FilesTooLarge {
+        /// The number of these files.
+        count: usize,
+    },
+}
+
+/// Returns why a location cannot take files of `sizes` bytes each.
+///
+/// `needed` is the space that the files take while they are fetched, which
+/// is less than their sum when partial data is continued or old files are
+/// replaced. `free` is the free space of the location, when it is known.
+/// `limit` is the size of the largest file that its file system can hold,
+/// when it has such a limit.
+#[must_use]
+pub fn obstacles(
+    sizes: &[u64],
+    needed: u64,
+    free: Option<Gib>,
+    limit: Option<u64>,
+) -> Vec<Obstacle> {
+    let mut found = Vec::new();
+    if free.is_some_and(|free| Gib::from_bytes(needed as f64) > free) {
+        found.push(Obstacle::TooLittleSpace { needed });
+    }
+    let count = limit.map_or(0, |limit| {
+        sizes.iter().filter(|&&size| size > limit).count()
+    });
+    if count > 0 {
+        found.push(Obstacle::FilesTooLarge { count });
+    }
+    found
 }
 
 /// Returns the total size of `candidates` whose entry in `selected` is true.
@@ -1402,6 +1699,53 @@ mod tests {
                 "{path}"
             );
         }
+        let root = Path::new("/models");
+        let hostile = "a\noutput = /home/user/.bashrc\nurl = https://evil.invalid/x";
+        for path in ["a\nb", "a\rb", "a\tb", "a\0b", "a\x7fb", hostile] {
+            for (model, file) in [("gen/plain", path), (path, "plain.gguf")] {
+                let result = Transfer::new(model, "rev", file, 7, None, root);
+                assert!(
+                    matches!(result, Err(DownloadError::UnsafePath { .. })),
+                    "{model:?} {file:?}"
+                );
+            }
+        }
+        assert!(Transfer::new("gen/plain", "rev", "a b/c d.gguf", 7, None, root).is_ok());
+    }
+
+    #[test]
+    fn a_value_in_the_config_of_curl_stays_on_one_line() {
+        assert_eq!(quoted("C:\\dir\\a \"b\""), "\"C:\\\\dir\\\\a \\\"b\\\"\"");
+        assert_eq!(quoted("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
+        let lines = request(
+            "https://host.invalid/a",
+            Path::new("/dir/a\noutput = /etc/x"),
+        );
+        assert_eq!(
+            lines,
+            "url = \"https://host.invalid/a\"\noutput = \"/dir/a\\noutput = /etc/x\"\n"
+        );
+        assert_eq!(lines.lines().count(), 2);
+    }
+
+    #[test]
+    fn a_partial_file_that_is_too_large_is_removed_before_the_download() {
+        let (folder, transfer) = transfer_of_abc("oversized", Some(ABC));
+        let part = part_of(transfer.target());
+        std::fs::write(&part, b"abcd").unwrap();
+        let prepared = prepare(&transfer);
+        let oversized_left = part.exists();
+        std::fs::write(&part, b"ab").unwrap();
+        prepare(&transfer).unwrap();
+        let smaller_left = part.exists();
+        std::fs::write(&part, b"abc").unwrap();
+        let fetched = fetch(&transfer, None, |_| {});
+        let named = transfer.is_present();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert_eq!(prepared.unwrap(), part);
+        assert!(!oversized_left && smaller_left);
+        assert!(matches!(fetched, Ok(Outcome::Downloaded)) && named);
     }
 
     #[test]
@@ -1486,7 +1830,6 @@ mod tests {
         assert!(matches!(outcome, Ok(Outcome::AlreadyPresent)));
         assert!(matches!(renamed, Ok(Outcome::Downloaded)));
         assert!(exists);
-        assert_eq!(quoted("C:\\dir\\a \"b\""), "\"C:\\\\dir\\\\a \\\"b\\\"\"");
     }
 
     /// The SHA-256 of `abc`.
@@ -1647,20 +1990,157 @@ mod tests {
 
         // A refused file is an HTTP error, whatever exit code curl gives.
         let url = "https://huggingface.co/pub/model/resolve/rev/file";
-        assert!(refusal(url, (Some(200), Some(0))).is_ok());
-        assert!(refusal(url, (Some(206), Some(0))).is_ok());
+        assert!(refusal(url, (Some(200), Some(0)), false).is_ok());
+        assert!(refusal(url, (Some(206), Some(0)), false).is_ok());
         assert!(matches!(
-            refusal(url, (Some(404), Some(92))),
+            refusal(url, (Some(404), Some(92)), false),
             Err(DownloadError::Http { status: 404, .. })
         ));
         assert!(matches!(
-            refusal(url, (Some(0), Some(6))),
+            refusal(url, (Some(0), Some(6)), false),
             Err(DownloadError::Curl { code: Some(6), .. })
         ));
         assert!(matches!(
-            refusal(url, (None, None)),
+            refusal(url, (None, None), false),
             Err(DownloadError::Curl { code: None, .. })
         ));
+    }
+
+    #[test]
+    fn curl_is_stopped_when_no_byte_arrives() {
+        // A server that takes the connection and never answers.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", server.local_addr().unwrap());
+        let folder = fixtures::temp("stall");
+        std::fs::create_dir_all(&folder).unwrap();
+        let config = format!(
+            "{}{}",
+            fetch_options(None),
+            request(&url, &folder.join("file.part"))
+        );
+        let started = Instant::now();
+        let run = curl_watched(&config, Duration::from_secs(1), || 0).unwrap();
+        let waited = started.elapsed();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert!(run.stalled && run.exit.is_none());
+        assert!(waited < Duration::from_secs(20), "{waited:?}");
+        assert!(reports(&run.stdout).is_empty());
+        assert!(matches!(
+            refusal(&url, (None, run.exit), run.stalled),
+            Err(DownloadError::Stalled { seconds: 120, .. })
+        ));
+        assert!(refusal(&url, (Some(200), Some(0)), true).is_ok());
+    }
+
+    #[test]
+    fn an_old_curl_is_refused_and_an_unknown_version_passes() {
+        let old = "curl 7.68.0 (x86_64-pc-linux-gnu) libcurl/7.68.0 OpenSSL/1.1.1f";
+        assert_eq!(too_old(old), Some("7.68.0".to_owned()));
+        assert_eq!(too_old("curl 7.75.0 (x86_64) libcurl/7.75.0"), None);
+        assert_eq!(too_old("curl 8.7.1 (x86_64-apple-darwin26.0)"), None);
+        assert_eq!(too_old("curl 10.0.0"), None);
+        assert_eq!(too_old(""), None);
+        assert_eq!(too_old("curl unknown"), None);
+        assert!(check_curl().is_ok());
+        let error = DownloadError::CurlTooOld {
+            version: "7.68.0".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "curl 7.68.0 is too old: version 7.75 or newer is needed"
+        );
+        let full = DownloadError::Curl {
+            url: "u".to_owned(),
+            code: Some(23),
+        };
+        assert_eq!(
+            full.to_string(),
+            "curl failed with exit code 23 (the file could not be written; is the disk full?) for u"
+        );
+    }
+
+    #[test]
+    fn a_location_is_refused_for_too_little_space_or_a_file_that_is_too_large() {
+        const GIB: u64 = 1 << 30;
+        let sizes = [5 * GIB, 3 * GIB, 100];
+        let space = Obstacle::TooLittleSpace { needed: 8 * GIB };
+        assert_eq!(obstacles(&sizes, 8 * GIB, None, None), []);
+        assert_eq!(obstacles(&sizes, 8 * GIB, Some(Gib::new(8.5)), None), []);
+        assert_eq!(
+            obstacles(&sizes, 8 * GIB, Some(Gib::new(7.9)), None),
+            [space]
+        );
+        // Partial data of 6 GiB is continued, so 2 GiB are needed.
+        assert_eq!(obstacles(&sizes, 2 * GIB, Some(Gib::new(7.9)), None), []);
+        // FAT holds a file of 4 GiB less one byte.
+        let fat = Some(u64::from(u32::MAX));
+        let large = Obstacle::FilesTooLarge { count: 1 };
+        assert_eq!(
+            obstacles(&sizes, 8 * GIB, Some(Gib::new(100.0)), fat),
+            [large]
+        );
+        assert_eq!(
+            obstacles(&sizes, 8 * GIB, Some(Gib::new(1.0)), fat),
+            [space, large]
+        );
+        assert_eq!(obstacles(&[u64::from(u32::MAX)], 0, None, fat), []);
+        assert_eq!(obstacles(&[], 0, Some(Gib::new(0.0)), fat), []);
+    }
+
+    #[test]
+    fn partial_and_staged_data_is_counted_and_the_staging_folder_is_named_by_the_repo() {
+        let (folder, transfer) = transfer_of_abc("partial", Some(ABC));
+        let part = part_of(transfer.target());
+        let none = transfer.partial_bytes();
+        let nothing_there = bytes_to_write(&transfer, &folder);
+        std::fs::write(&part, b"ab").unwrap();
+        let some = transfer.partial_bytes();
+        let continued = bytes_to_write(&transfer, &folder);
+        std::fs::write(&part, b"abcd").unwrap();
+        let oversized = transfer.partial_bytes();
+
+        let staging = staging(&folder, "pub/model").unwrap();
+        let before = staged_bytes(&staging, &transfer);
+        let staged = staging.join(transfer.path());
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        // A file with its full length and no data, as the client makes it.
+        std::fs::File::create(&staged).unwrap().set_len(3).unwrap();
+        let empty = staged_bytes(&staging, &transfer);
+        std::fs::write(&staged, b"abc").unwrap();
+        let full = staged_bytes(&staging, &transfer);
+        let from_torrent = bytes_to_write(&transfer, &staging);
+        std::fs::write(transfer.target(), b"abc").unwrap();
+        let present = bytes_to_write(&transfer, &folder);
+        remove_staging(&folder, &staging);
+        let removed = !folder.join(".torrents").exists();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert_eq!((none, some, oversized), (0, 2, 0));
+        assert_eq!(
+            (nothing_there, continued, from_torrent, present),
+            (3, 1, 0, 0)
+        );
+        assert_eq!(staging, folder.join(".torrents/pub/model"));
+        assert_eq!((before, empty, full), (0, 0, 3));
+        assert!(removed);
+        assert!(super::staging(Path::new("/m"), "../x").is_err());
+    }
+
+    #[test]
+    fn small_files_are_fetched_together_when_there_are_two_or_more() {
+        let root = Path::new("/models");
+        let file =
+            |path: &str, bytes| Transfer::new("p/m", "rev", path, bytes, None, root).unwrap();
+        let one = [file("a.json", 10), file("big.gguf", SMALL_FILE)];
+        let two = [
+            file("a.json", 10),
+            file("big.gguf", SMALL_FILE),
+            file("b.json", 0),
+        ];
+        assert!(small(&one).is_empty());
+        let paths: Vec<&str> = small(&two).iter().map(|transfer| transfer.path()).collect();
+        assert_eq!(paths, ["a.json", "b.json"]);
     }
 
     #[test]

@@ -53,6 +53,15 @@ sha256_of() {
     fi
 }
 
+# Downloads the address $2 to the file $1.
+#
+# The host of the release files has several addresses. Without a limit, curl
+# waits up to a minute for an address that does not answer before it tries
+# the next one. With a limit of 10 seconds it gives the first address 5.
+fetch() {
+    curl --fail --silent --location --connect-timeout 10 --retry 2 --output "$1" "$2"
+}
+
 # Downloads the released binary for this machine to $1/sea-oracle.
 #
 # Returns 1 when no usable binary is released, so that the caller builds
@@ -66,10 +75,11 @@ fetch_release() {
         return 1
     fi
     file="sea-oracle-$target.tar.gz"
-    if ! curl --fail --silent --location --output "$1/$file" "$releases/$file"; then
+    echo "Downloading the released binary for $target."
+    if ! fetch "$1/$file" "$releases/$file"; then
         return 1
     fi
-    if ! curl --fail --silent --location --output "$1/$file.sha256" "$releases/$file.sha256"; then
+    if ! fetch "$1/$file.sha256" "$releases/$file.sha256"; then
         echo "The release states no SHA-256 for $file, so the file is not used."
         return 1
     fi
@@ -162,12 +172,14 @@ elif ! fetch_release "$work"; then
     build_from_source "$work"
 fi
 
-# The old file is removed first, so that the new one is a new file. macOS
-# can refuse to run a program whose file was overwritten in place.
+# Copied to a temporary name and renamed: the folder always holds a complete
+# program, and macOS can refuse to run a file that was overwritten in place.
 mkdir -p "$bin_dir"
-rm -f "$bin_dir/sea-oracle"
-cp "$work/sea-oracle" "$bin_dir/sea-oracle"
-chmod 755 "$bin_dir/sea-oracle"
+new="$bin_dir/sea-oracle.new.$$"
+trap 'rm -rf "$work" "$new"' EXIT
+cp "$work/sea-oracle" "$new"
+chmod 755 "$new"
+mv -f "$new" "$bin_dir/sea-oracle"
 rm -rf "$work"
 trap - EXIT
 

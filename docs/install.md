@@ -4,8 +4,9 @@
 
 - `curl`. The install command uses it. `download` and `update` need version
   7.75 or newer.
-- To build from source: a Rust toolchain and a C compiler. The code is tested
-  with Rust 1.100. Older versions were not tested.
+- To build from source: Rust 1.95 or newer and a C compiler. `cargo` refuses
+  to build with an older version. The test workflow tests the code with the
+  current stable version and checks that Rust 1.95 compiles it.
 - To regenerate the catalogue files: Python 3.
 
 ## With one command
@@ -13,12 +14,17 @@
 On macOS and on Linux:
 
 ```sh
-curl -fsSL https://github.com/ocdbytes/sea-oracle/releases/latest/download/install.sh | sh
+curl -fsSL --connect-timeout 10 https://github.com/ocdbytes/sea-oracle/releases/latest/download/install.sh | sh
 ```
 
 The command runs the install script of the latest release. The script
 downloads the program for your platform and compares it with the SHA-256 that
 the release states. It needs no Rust toolchain and no clone of the repository.
+
+`--connect-timeout 10` keeps the command short on a network where one address
+of GitHub's file host does not answer. Without it, `curl` can wait a minute
+for that address before it tries the next one. The script sets the same limit
+for its own downloads.
 
 | Platform | Release file |
 |---|---|

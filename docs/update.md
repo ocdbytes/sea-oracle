@@ -45,7 +45,10 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
 | `not reachable` | The files of the repo could not be listed, for example because the repo was removed. |
 
 The command ends with exit code 1 when a file failed, a build was not
-reachable, or a build is incomplete.
+reachable, or a build is incomplete. It also does so when the location is
+not there, when it cannot take the new files, when Hugging Face refuses the
+token, and when it would have to ask and the input is not a terminal:
+pass `--yes` there.
 
 ## How an update behaves
 
@@ -55,6 +58,14 @@ reachable, or a build is incomplete.
   is not kept.
 - An update that is interrupted leaves every file either old or new. Run the
   command again to continue.
+- The command stops before it fetches when the location has too little space
+  for the new files, or when it is on a FAT file system and a new file has
+  4 GiB or more. A new file takes the place of its old file before the next
+  one is fetched, so the location needs room for the largest new file, and
+  not for all of them.
+- Only one command writes to a location at a time. `update` stops with a
+  message while a `download` or another `update` writes to the same
+  location.
 - When a changed build has another size, the memory rules of `analyse` are
   applied to it again. The report says when the build fits worse than before.
 - A small file that you edited counts as changed, and is fetched again.

@@ -1,0 +1,15 @@
+# The configuration of cargo-deny. The test workflow runs
+# `cargo deny check advisories` with it.
+#
+# Each ignored advisory gives its reason. Remove an entry when an update of
+# `Cargo.lock` removes the package or the defect.
+
+[advisories]
+# Report a package without a maintainer also when another package brings it
+# in. This is the default before cargo-deny 0.22.0. From that version the
+# default is "workspace", which reports direct dependencies only.
+unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0293", reason = "ringbuf 0.4.8 frees an element twice when the Drop of an element panics. The only ring buffer in the dependency tree is SharedRb<Heap<u8>> in librqbit-utp 0.7.0 (src/stream_tx.rs), and u8 has no Drop. The fix is in ringbuf 0.5.2, and librqbit-utp 0.7.0, the newest version, requires ringbuf 0.4." },
+    { id = "RUSTSEC-2026-0543", reason = "A notice that chrono has no maintainer. It names no defect. librqbit-dht 9.1.0, the newest version, requires chrono 0.4 and reads the current time with it (src/peer_store.rs)." },
+]

@@ -21,10 +21,10 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use librqbit::storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage};
@@ -43,10 +43,11 @@ pub const STALL: Duration = Duration::from_secs(30);
 /// The time between two looks at the state of a torrent.
 const POLL: Duration = Duration::from_millis(250);
 
-/// Turns an error of the library into a [`DownloadError::Torrent`].
+/// Turns an error of the library into a [`DownloadError::Torrent`]. The
+/// text can hold what a peer sent, so its control characters are replaced.
 fn failed(error: impl std::fmt::Display) -> DownloadError {
     DownloadError::Torrent {
-        reason: format!("{error:#}"),
+        reason: format!("{error:#}").replace(char::is_control, " "),
     }
 }
 
@@ -173,6 +174,11 @@ fn indices(torrent: &[u8], files: &[(&str, u64)]) -> Result<Vec<Option<usize>>, 
                 .position(|(name, len, padding)| !padding && name == path && len == bytes)
         })
         .collect())
+}
+
+/// Runs `work`, which reads or writes a file, from an async function.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(work)
 }
 
 /// Notes when a torrent last delivered new data.
@@ -318,15 +324,10 @@ async fn fetch_in(
 /// written. An error is ignored: without the file, peers are asked for the
 /// file list again.
 pub(crate) fn keep(file: &Path, torrent: &[u8]) {
-    let part = file.with_extension("torrent.part");
-    let written = file
+    let _ = file
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&part, torrent))
-        .and_then(|()| std::fs::rename(&part, file));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
+        .and_then(|()| crate::write_atomic(file, torrent));
 }
 
 /// A storage that reads the files of a torrent where they are on disk, and
@@ -337,7 +338,7 @@ pub(crate) fn keep(file: &Path, torrent: &[u8]) {
 /// counts its data as missing.
 #[derive(Clone)]
 struct InPlace {
-    files: Arc<HashMap<usize, Mutex<File>>>,
+    files: Arc<HashMap<usize, File>>,
 }
 
 impl StorageFactory for InPlace {
@@ -361,10 +362,8 @@ impl TorrentStorage for InPlace {
         let Some(file) = self.files.get(&file_id) else {
             anyhow::bail!("file {file_id} of the torrent is not on disk");
         };
-        // The lock keeps the seek and the read of one caller together.
-        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
-        file.seek(SeekFrom::Start(offset))?;
-        Ok(file.read_exact(buf)?)
+        // A read at an offset needs no lock: it moves no position of the file.
+        Ok(file.read_exact_at(buf, offset)?)
     }
 
     fn pwrite_all(&self, _: usize, _: u64, _: &[u8]) -> anyhow::Result<()> {
@@ -416,18 +415,42 @@ impl Seed {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Seeding {
-    /// The torrents that are being seeded.
-    pub seeded: usize,
-    /// The torrents that are not seeded, because they have no torrent file
-    /// in the location and no peer gave their file list.
-    pub unlisted: usize,
-    /// The torrents that are not seeded, because they hold none of the
-    /// files, or a file on disk does not match its torrent.
-    pub rejected: usize,
-    /// The peers that are connected.
-    pub peers: u32,
-    /// The bytes uploaded since the start.
-    pub uploaded: u64,
+    seeded: usize,
+    unlisted: usize,
+    rejected: usize,
+    peers: u32,
+    uploaded: u64,
+}
+
+impl Seeding {
+    /// Returns the number of torrents that are being seeded.
+    pub fn seeded(&self) -> usize {
+        self.seeded
+    }
+
+    /// Returns the number of torrents that are not seeded, because they
+    /// have no torrent file in the location and no peer gave their file
+    /// list.
+    pub fn unlisted(&self) -> usize {
+        self.unlisted
+    }
+
+    /// Returns the number of torrents that are not seeded, because they
+    /// hold none of the files, or a file on disk does not match its
+    /// torrent.
+    pub fn rejected(&self) -> usize {
+        self.rejected
+    }
+
+    /// Returns the number of peers that are connected.
+    pub fn peers(&self) -> u32 {
+        self.peers
+    }
+
+    /// Returns the bytes uploaded since the start.
+    pub fn uploaded(&self) -> u64 {
+        self.uploaded
+    }
 }
 
 /// Uploads the files of `seeds` to other peers, until Ctrl-C or until
@@ -479,11 +502,12 @@ async fn start(
     let mut files = HashMap::new();
     for (index, file) in found.into_iter().zip(&seed.files) {
         if let Some(index) = index {
-            let opened = File::open(file.target()).map_err(|source| DownloadError::Io {
-                path: file.target().to_owned(),
-                source,
-            })?;
-            files.insert(index, Mutex::new(opened));
+            let opened =
+                blocking(|| File::open(file.target())).map_err(|source| DownloadError::Io {
+                    path: file.target().to_owned(),
+                    source,
+                })?;
+            files.insert(index, opened);
         }
     }
     if files.is_empty() {
@@ -524,7 +548,10 @@ async fn seed_in(
     let asked: Vec<_> = seeds
         .iter()
         .map(|seed| {
-            let magnet = seed.magnet.clone().filter(|_| !seed.stored.exists())?;
+            let magnet = seed
+                .magnet
+                .clone()
+                .filter(|_| !blocking(|| seed.stored.exists()))?;
             let session = Arc::clone(session);
             Some(tokio::spawn(async move {
                 listed(&session, &magnet, Vec::new()).await
@@ -543,7 +570,7 @@ async fn seed_in(
                     continue;
                 }
             },
-            None => match std::fs::read(&seed.stored) {
+            None => match blocking(|| std::fs::read(&seed.stored)) {
                 Ok(torrent) => (torrent, Vec::new()),
                 Err(_) => {
                     state.unlisted += 1;
@@ -554,7 +581,7 @@ async fn seed_in(
         match start(session, seed, &torrent, peers).await? {
             Some(handle) => {
                 if from_peers {
-                    keep(&seed.stored, &torrent);
+                    blocking(|| keep(&seed.stored, &torrent));
                 }
                 handles.push(handle);
                 state.seeded += 1;
@@ -695,7 +722,10 @@ mod tests {
                 .await
                 .unwrap();
             refusing.stop().await;
-            assert_eq!((state.seeded, state.rejected, state.unlisted), (0, 1, 0));
+            assert_eq!(
+                (state.seeded(), state.rejected(), state.unlisted()),
+                (0, 1, 0)
+            );
 
             // The right files are seeded, with no peer asked for the list.
             let seeder = session(&state_folder, local(true, true)).await.unwrap();
@@ -703,7 +733,10 @@ mod tests {
             let state = seed_in(&seeder, &seeds, Some(Duration::ZERO), &mut |_| {})
                 .await
                 .unwrap();
-            assert_eq!((state.seeded, state.rejected, state.unlisted), (1, 0, 0));
+            assert_eq!(
+                (state.seeded(), state.rejected(), state.unlisted()),
+                (1, 0, 0)
+            );
 
             // A download gets the file list and both files from this client.
             let peer = (
@@ -740,7 +773,10 @@ mod tests {
                 .await
                 .unwrap();
             again.stop().await;
-            assert_eq!((state.seeded, state.rejected, state.unlisted), (1, 0, 0));
+            assert_eq!(
+                (state.seeded(), state.rejected(), state.unlisted()),
+                (1, 0, 0)
+            );
         });
 
         // Seeding wrote nothing: not to the files, not beside them, and not

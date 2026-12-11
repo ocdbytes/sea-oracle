@@ -26,6 +26,9 @@
 //! and never an error: the file is then fetched over HTTPS. `models.md`
 //! section 13.11 gives the request and the rules.
 
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::download;
 
 /// The address of the index.
@@ -130,7 +133,8 @@ fn infohash_of(magnet: &str) -> Option<String> {
 fn mirror_of(line: &str, repo: &str) -> Option<Mirror> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let (&listed, &magnet) = (fields.first()?, fields.last()?);
-    if !lists(listed, repo) {
+    // The name is printed, and a control character could change what the terminal shows.
+    if !lists(listed, repo) || listed.chars().any(char::is_control) {
         return None;
     }
     let word = fields.iter().position(|field| field.starts_with("seed"))?;
@@ -162,6 +166,25 @@ fn words(repo: &str) -> String {
         .join("+")
 }
 
+/// Creates a new folder for the answers of one lookup, in the folder for
+/// temporary files, and returns it. Returns `None` when it cannot be made.
+///
+/// On Linux the folder for temporary files is shared by all users. A folder
+/// that is already there can belong to another user, who can have put links
+/// into it that point at files of this user, which `curl` would then write
+/// to. So the folder is made with `create_dir`, which fails for a name that
+/// exists, also when the name is a link. The name holds the time in
+/// nanoseconds, so that another user cannot take it in advance and so stop
+/// every lookup.
+fn answer_folder() -> Option<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let name = format!("sea-oracle-index-{}-{nanos}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
+    std::fs::create_dir(&folder).ok().map(|()| folder)
+}
+
 /// Asks the index for the torrents of `repos`, with one request for each
 /// repo.
 ///
@@ -175,10 +198,9 @@ pub fn lookup(repos: &[&str]) -> Vec<Mirror> {
     }
     // Each answer goes to its own file. The requests run at the same time,
     // and their answers would be mixed on one stream.
-    let folder = std::env::temp_dir().join(format!("sea-oracle-index-{}", std::process::id()));
-    if std::fs::create_dir_all(&folder).is_err() {
+    let Some(folder) = answer_folder() else {
         return Vec::new();
-    }
+    };
     let answer = |number: usize| folder.join(number.to_string());
     let mut config = format!(
         "silent\nlocation\nuser-agent = \"sea-oracle\"\nmax-filesize = {MAX_ANSWER}\n\
@@ -187,11 +209,7 @@ pub fn lookup(repos: &[&str]) -> Vec<Mirror> {
     );
     for (number, repo) in repos.iter().enumerate() {
         let url = format!("{INDEX}/s/{}", words(repo));
-        config.push_str(&format!(
-            "url = {}\noutput = {}\n",
-            download::quoted(&url),
-            download::quoted(&answer(number).to_string_lossy())
-        ));
+        config.push_str(&download::request(&url, &answer(number)));
     }
     // What `curl` wrote before it ended is read, whatever its exit code.
     let _ = download::curl_output(&config);
@@ -255,6 +273,11 @@ not found
         assert_eq!(parse(ANSWER, "pub/one-more").len(), 1);
         assert!(parse(ANSWER, "pub/none").is_empty());
         assert!(parse("", "pub/one").is_empty());
+        let magnet = "magnet:?xt=urn:btih:4fe4b101834ac0e5a63fbd9ee233a6e191ca6d2e";
+        let line = |owner: &str| format!("{owner}/one  1 GiB  5 seeds  {magnet}");
+        assert_eq!(parse(&line("copy"), "pub/one").len(), 1);
+        assert!(parse(&line("co\x1b[2Kpy"), "pub/one").is_empty());
+        assert!(parse(&line("co\u{9b}py"), "pub/one").is_empty());
     }
 
     #[test]
@@ -296,5 +319,17 @@ not found
     fn a_repo_id_gives_the_search_words() {
         assert_eq!(words("pub/one model"), "pub+one%20model");
         assert!(lookup(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_answers_go_to_a_folder_that_was_not_there() {
+        let (first, second) = (answer_folder().unwrap(), answer_folder().unwrap());
+        // A folder that exists is never taken: `create_dir` refuses it.
+        let taken = std::fs::create_dir(&first).is_err();
+        let made = first.is_dir() && second.is_dir() && first != second;
+        for folder in [&first, &second] {
+            std::fs::remove_dir(folder).unwrap();
+        }
+        assert!(taken && made);
     }
 }

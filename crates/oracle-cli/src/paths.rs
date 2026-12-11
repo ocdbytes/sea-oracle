@@ -16,7 +16,7 @@ fn user_home(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 /// Returns the sea-oracle home, or `None` when no home folder is known.
 ///
 /// `env` returns the value of an environment variable.
-pub fn oracle_home(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn oracle_home(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("SEA_ORACLE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -24,23 +24,23 @@ pub fn oracle_home(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 /// Returns the file in `home` that holds the builds found by `analyse`.
-pub fn saved_list(home: &Path) -> PathBuf {
+pub(crate) fn saved_list(home: &Path) -> PathBuf {
     home.join("supported.csv")
 }
 
 /// Returns the file in `home` that holds the likes fetched from Hugging Face.
-pub fn likes(home: &Path) -> PathBuf {
+pub(crate) fn likes(home: &Path) -> PathBuf {
     home.join("likes.csv")
 }
 
 /// Returns the default download location in `home`.
-pub fn models(home: &Path) -> PathBuf {
+pub(crate) fn models(home: &Path) -> PathBuf {
     home.join("models")
 }
 
 /// The options that name the download location.
 #[derive(Debug, Default, PartialEq, clap::Args)]
-pub struct Location {
+pub(crate) struct Location {
     /// Location of the downloads [default: ~/.sea-oracle/models]
     #[arg(long, value_name = "PATH")]
     pub dir: Option<String>,
@@ -69,23 +69,40 @@ impl Location {
     /// Returns an error when the disk is not found, when several disks are
     /// attached and none is named, or when no option is given and no home
     /// folder is known.
-    pub fn path(&self) -> Result<PathBuf, String> {
+    pub(crate) fn path(&self) -> Result<PathBuf, LocationError> {
+        let problem = |text: String| LocationError(text);
         match (&self.dir, &self.disk) {
+            (Some(dir), _) if dir.trim().is_empty() => Err(problem(
+                "--dir needs the path of a folder, and got an empty text".to_owned(),
+            )),
             (Some(dir), _) => Ok(expand(dir, env)),
             (None, Some(name)) => {
                 let disks = hardware::disks();
                 let names: Vec<String> = disks.iter().map(Mount::name).collect();
                 match pick(&names, name) {
                     Ok(index) => Ok(disks[index].point().join("sea-oracle").join("models")),
-                    Err(problem) => Err(format!("{problem}{}", listing(&disks))),
+                    Err(reason) => Err(problem(format!("{reason}{}", listing(&disks)))),
                 }
             }
             (None, None) => oracle_home(env).map(|home| models(&home)).ok_or_else(|| {
-                "no home folder is known; pass --dir or set SEA_ORACLE_HOME".to_owned()
+                problem("no home folder is known; pass --dir or set SEA_ORACLE_HOME".to_owned())
             }),
         }
     }
 }
+
+/// Why the options give no download location. The text is one line, or one
+/// line and the list of the attached disks.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LocationError(String);
+
+impl std::fmt::Display for LocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LocationError {}
 
 /// Returns the index in `disks`, the names of the attached disks, of the
 /// disk with the name `name`, or of the only disk when `name` is empty. The
@@ -133,7 +150,7 @@ fn listing(disks: &[Mount]) -> String {
 }
 
 /// Turns a path typed by the user into a path, expanding a leading `~`.
-pub fn expand(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {
+pub(crate) fn expand(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {
     let text = text.trim();
     let rest = text
         .strip_prefix("~/")
@@ -145,7 +162,7 @@ pub fn expand(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {
 }
 
 /// Formats a path for display, with the home folder written as `~`.
-pub fn display(path: &Path, env: impl Fn(&str) -> Option<String>) -> String {
+pub(crate) fn display(path: &Path, env: impl Fn(&str) -> Option<String>) -> String {
     match user_home(&env).and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
@@ -153,7 +170,9 @@ pub fn display(path: &Path, env: impl Fn(&str) -> Option<String>) -> String {
     }
 }
 
-pub fn env(name: &str) -> Option<String> {
+/// Returns the value of the environment variable `name`, when it is set
+/// and is valid text.
+pub(crate) fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
@@ -191,6 +210,17 @@ mod tests {
 
         let folder: Location = parse("--dir /mnt/models").unwrap();
         assert_eq!(folder.path(), Ok(PathBuf::from("/mnt/models")));
+        for empty in ["", "   "] {
+            let location = Location {
+                dir: Some(empty.to_owned()),
+                disk: None,
+            };
+            let error = location.path().unwrap_err().to_string();
+            assert!(
+                error.starts_with("--dir needs the path of a folder"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

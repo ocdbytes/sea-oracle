@@ -14,20 +14,15 @@ use oracle_core::download::{self, Check, Transfer};
 use oracle_core::installed::Installed;
 
 use super::download::{file_size, gib};
-use super::{Result, plural};
+use super::{Result, load_record, plural, with_causes};
 use crate::paths;
 use crate::style::{Painter, Style};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     #[command(flatten)]
     location: paths::Location,
 }
-
-/// What a command prints for a location without recorded builds.
-pub(super) const NO_RECORD: &str = "No downloaded build is recorded there. `sea-oracle download` writes the record. \
-     For builds that an older version downloaded, run the same download command again: \
-     it skips the files that are there and records them.";
 
 /// The number of files with each result.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -52,6 +47,7 @@ pub(super) fn recorded(installed: &Installed, root: &Path) -> Result<Vec<(String
                 .iter()
                 .map(|file| file.transfer(root))
                 .collect::<std::result::Result<_, _>>()?;
+            // invariant: `Installed::builds` returns no empty build.
             Ok((build[0].model().to_owned(), transfers))
         })
         .collect()
@@ -99,7 +95,15 @@ fn check_files(builds: &[(String, Vec<Transfer>)], paint: Painter) -> Result<Tal
                 transfer.path(),
                 paint.paint(Style::DIM, file_size(transfer.bytes()))
             );
-            let check = download::check(transfer)?;
+            let check = match download::check(transfer) {
+                Ok(check) => check,
+                Err(error) => {
+                    tally.failed += 1;
+                    let text = format!("cannot be read: {}", with_causes(&error));
+                    outln!("{}", paint.paint(Style::RED, text));
+                    continue;
+                }
+            };
             match check {
                 Check::Verified => tally.verified += 1,
                 Check::SizeOnly => tally.size_only += 1,
@@ -118,15 +122,13 @@ fn check_files(builds: &[(String, Vec<Transfer>)], paint: Painter) -> Result<Tal
 ///
 /// Returns an error when the location is not known, the record or a file
 /// cannot be read, or a file is missing or differs from the record.
-pub fn run(args: &Args, paint: Painter) -> Result<()> {
+pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     let root = args.location.path()?;
-    let builds = recorded(&Installed::load(&root)?, &root)?;
-    let label = |text: &str| paint.paint(Style::DIM, format!("{text:<9} "));
-    outln!("{}{}", label("Location"), paths::display(&root, paths::env));
-    if builds.is_empty() {
-        outln!("{NO_RECORD}");
+    let Some(installed) = load_record(&root, paint)? else {
         return Ok(());
-    }
+    };
+    let builds = recorded(&installed, &root)?;
+    let label = |text: &str| paint.paint(Style::DIM, format!("{text:<9} "));
     let files: usize = builds.iter().map(|(_, transfers)| transfers.len()).sum();
     let bytes: u64 = builds
         .iter()
@@ -139,8 +141,9 @@ pub fn run(args: &Args, paint: Painter) -> Result<()> {
         paint.paint(
             Style::BOLD,
             format!(
-                "{}, {files} files, {}",
+                "{}, {}, {}",
                 plural(builds.len(), "build"),
+                plural(files, "file"),
                 gib(bytes)
             )
         )
@@ -160,9 +163,10 @@ pub fn run(args: &Args, paint: Painter) -> Result<()> {
     }
     if tally.failed > 0 {
         return Err(format!(
-            "{} of {files} files failed the check. Delete a file with a wrong size or SHA-256, \
+            "{} of {} failed the check. Delete a file with a wrong size or SHA-256, \
              then run `sea-oracle download` again to fetch what is missing.",
-            tally.failed
+            tally.failed,
+            plural(files, "file")
         )
         .into());
     }

@@ -20,17 +20,17 @@
 
 use std::io::{self, Write};
 
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, MoveTo};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::Print;
-use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen};
 use crossterm::{execute, queue};
 use oracle_core::Gib;
 use oracle_core::catalogue::Credibility;
 use oracle_core::download::{self, Candidate, Preset, UseCase};
 use oracle_core::fit::Fit;
 
-use crate::commands::plural;
+use crate::commands::{FULL_SCREEN, clip, plural, restore_terminal, terminal_is};
 use crate::style::{Painter, Style};
 
 /// The lines above the list: title, location, selection, use case, a rule
@@ -55,7 +55,7 @@ const STATUS_WIDTH: usize = 17;
 const DETAIL_INDENT: usize = 8;
 
 /// A group of the list. The groups are the sets that the presets select.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     /// Builds that run, of models that the catalogue flags as essential.
     Essential,
@@ -97,7 +97,7 @@ enum Row {
 
 /// A change to the screen, produced by a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     Up,
     Down,
     PageUp,
@@ -124,7 +124,7 @@ pub enum Action {
 
 /// What the screen does after an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Flow {
+pub(crate) enum Flow {
     /// Stay on the screen.
     Continue,
     /// Leave the screen and download the selection.
@@ -133,8 +133,10 @@ pub enum Flow {
     Quit,
 }
 
+/// What the selection screen shows: the builds, the selection, the cursor
+/// and the download location.
 #[derive(Clone, Debug)]
-pub struct State<'a> {
+pub(crate) struct State<'a> {
     candidates: Vec<Candidate<'a>>,
     selected: Vec<bool>,
     usecase: UseCase,
@@ -160,7 +162,7 @@ impl<'a> State<'a> {
     /// the download location as the user sees it. `fetched` says how long
     /// ago the likes were fetched from Hugging Face, such as `12 min ago`,
     /// and is `None` when no model has live numbers.
-    pub fn new(
+    pub(crate) fn new(
         candidates: Vec<Candidate<'a>>,
         preset: Preset,
         usecase: UseCase,
@@ -184,34 +186,39 @@ impl<'a> State<'a> {
     }
 
     /// Returns the download location as the user typed it.
-    pub fn location(&self) -> &str {
+    pub(crate) fn location(&self) -> &str {
         &self.location
     }
 
-    pub fn set_free(&mut self, free: Option<Gib>) {
+    /// Sets the free space of the download location, when it is known.
+    pub(crate) fn set_free(&mut self, free: Option<Gib>) {
         self.free = free;
     }
 
-    pub fn is_editing(&self) -> bool {
+    /// Returns true while the user edits the download location.
+    pub(crate) fn is_editing(&self) -> bool {
         self.edit.is_some()
     }
 
     /// Returns, for each candidate, whether it is selected.
-    pub fn selected(&self) -> &[bool] {
+    pub(crate) fn selected(&self) -> &[bool] {
         &self.selected
     }
 
     /// Returns the candidates, in the order of [`Self::selected`].
     #[cfg(test)]
-    pub fn candidates(&self) -> &[Candidate<'a>] {
+    pub(crate) fn candidates(&self) -> &[Candidate<'a>] {
         &self.candidates
     }
 
-    /// Returns the positions of the candidates of the current use case.
+    /// Returns the positions of the candidates of the current use case,
+    /// group by group. The order inside a group is that of the saved list.
     fn visible(&self) -> Vec<usize> {
-        (0..self.candidates.len())
+        let mut visible: Vec<usize> = (0..self.candidates.len())
             .filter(|&i| self.usecase.includes(self.candidates[i].model().category()))
-            .collect()
+            .collect();
+        visible.sort_by_key(|&i| Group::of(&self.candidates[i]));
+        visible
     }
 
     /// Returns the rows of the list: each visible build, and a heading
@@ -244,7 +251,7 @@ impl<'a> State<'a> {
     }
 
     /// Applies `action`. `page` is the number of builds the list shows.
-    pub fn apply(&mut self, action: Action, page: usize) -> Flow {
+    pub(crate) fn apply(&mut self, action: Action, page: usize) -> Flow {
         if let Some(text) = &mut self.edit {
             match action {
                 Action::Insert(c) => text.push(c),
@@ -335,16 +342,21 @@ impl<'a> State<'a> {
     }
 
     /// Returns the number of rows the list shows in a window of `height`.
-    pub fn page(height: usize) -> usize {
+    pub(crate) fn page(height: usize) -> usize {
         height.saturating_sub(HEADER_LINES + FOOTER_LINES)
     }
 
     /// Draws the screen as lines for a window of `width` by `height`.
-    pub fn render(&self, width: usize, height: usize, paint: Painter) -> Vec<String> {
+    pub(crate) fn render(&self, width: usize, height: usize, paint: Painter) -> Vec<String> {
         if width < MIN_WIDTH || height < MIN_HEIGHT {
+            let leave = if self.is_editing() {
+                "Press Esc, then q to leave."
+            } else {
+                "Press q to leave."
+            };
             return vec![
                 "The window is too small for the list.".to_owned(),
-                format!("It needs {MIN_WIDTH} columns and {MIN_HEIGHT} rows. Press q to leave."),
+                format!("It needs {MIN_WIDTH} columns and {MIN_HEIGHT} rows. {leave}"),
             ];
         }
         let label = |text: &str| paint.paint(Style::DIM, format!(" {text:<9} "));
@@ -671,7 +683,7 @@ fn build_label(candidate: &Candidate<'_>) -> String {
 /// Returns how a build runs on the device of the saved list: the colour,
 /// the short text of the list and the text that follows `Runs` in the
 /// details.
-pub(super) fn status(fit: Option<Fit>) -> (Style, &'static str, &'static str) {
+pub(in crate::commands) fn status(fit: Option<Fit>) -> (Style, &'static str, &'static str) {
     match fit {
         Some(Fit::Native) => (Style::GREEN, "runs natively", "natively"),
         Some(Fit::TableOnDisk) => (
@@ -693,18 +705,6 @@ pub(super) fn status(fit: Option<Fit>) -> (Style, &'static str, &'static str) {
     }
 }
 
-/// Shortens `text` to `width` characters and marks the cut with `…`.
-fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
-}
-
 /// Shortens `text` to `width` characters from the left, keeping its end.
 ///
 /// The end of a path is the part the user is typing.
@@ -721,7 +721,7 @@ fn clip_left(text: &str, width: usize) -> String {
 ///
 /// `editing` says whether the user edits the download location, where
 /// letters are text and not commands.
-pub fn action(key: KeyEvent, editing: bool) -> Option<Action> {
+pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return (key.code == KeyCode::Char('c')).then_some(Action::Cancel);
     }
@@ -761,16 +761,18 @@ struct Terminal;
 impl Terminal {
     fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
+        terminal_is(FULL_SCREEN);
+        // The guard exists before the next step, so that the terminal is
+        // restored when that step fails.
+        let guard = Self;
         execute!(io::stdout(), EnterAlternateScreen, Hide)?;
-        Ok(Self)
+        Ok(guard)
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // Nothing useful can be done when the terminal cannot be restored.
-        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
+        restore_terminal();
     }
 }
 
@@ -782,7 +784,7 @@ impl Drop for Terminal {
 /// # Errors
 ///
 /// Returns an error when the terminal cannot be read or written.
-pub fn run(
+pub(crate) fn run(
     state: &mut State<'_>,
     paint: Painter,
     free: impl Fn(&str) -> Option<Gib>,
@@ -793,6 +795,8 @@ pub fn run(
     loop {
         let (width, height) = terminal::size()?;
         let (width, height) = (usize::from(width), usize::from(height));
+        // The window may have a new size.
+        state.scroll(State::page(height));
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
         for (row, line) in state.render(width, height, paint).iter().enumerate() {
             let Ok(row) = u16::try_from(row) else { break };
@@ -861,7 +865,10 @@ mod tests {
 
     /// Returns the saved list of a machine that runs the four GGUF models.
     fn saved() -> SavedList {
-        let text = "# sea-oracle saved list, version 2\n# device: Test machine\n# os: test\n\
+        let text = concat!(
+            "# sea-oracle saved list, version 2, sea-oracle ",
+            env!("CARGO_PKG_VERSION"),
+            "\n# device: Test machine\n# os: test\n\
                     # arch: test\n# ram_gib: 32.000\n# vram_gib: 24.000\n# shared_memory: no\n\
                     # reserve_gib: 6.000\n# gpu_reserve_gib: 1.000\n# context_gib: 2.000\n\
                     # memory_detected: yes\n\
@@ -869,7 +876,8 @@ mod tests {
                     essential,sec/one,one.gguf,native,1.0,loader\n\
                     essential,gen/three,three.gguf,table-on-disk,2.5,loader;second\n\
                     supported,sec/two,two.gguf,split-with-ram,2.0,loader\n\
-                    supported,gen/four,four.gguf,ssd-streaming,,loader\n";
+                    supported,gen/four,four.gguf,ssd-streaming,,loader\n"
+        );
         SavedList::parse(text).unwrap()
     }
 
@@ -1155,8 +1163,6 @@ mod tests {
         assert!(lines.iter().all(|line| line.chars().count() <= MIN_WIDTH));
         assert!(state.render(40, 24, plain())[0].contains("too small"));
         assert!(state.render(100, MIN_HEIGHT - 1, plain())[0].contains("too small"));
-        assert_eq!(clip("abcdef", 4), "abc…");
-        assert_eq!(clip("abcdef", 0), "");
         assert_eq!(clip_left("/a/long/path", 6), "…/path");
     }
 

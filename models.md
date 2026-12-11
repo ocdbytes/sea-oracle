@@ -242,7 +242,7 @@ repos from your list are left out, except in the first row.
 | What is stored | Size |
 |---|---|
 | Your 44 repos, using the sizes in your screenshot | 4,975 GiB (4.9 TiB) |
-| One 4-bit-class build from each of the 93 repos | 11,870 GiB (11.6 TiB) |
+| One 4-bit-class build from each of the 93 repos | 11,871 GiB (11.6 TiB) |
 | ...of which builds of 64 GiB or less (54 repos) | 1,351 GiB |
 | ...of which larger builds (39 repos) | 10,519 GiB |
 | Every file in all 93 repos | 27,653 GiB (27.0 TiB) |
@@ -259,7 +259,7 @@ the file chosen for each repo.
 | Store byte-identical files once | 789 GiB (6.7%) | Computed from the SHA-256 hashes the Hub publishes |
 | Then compress with `zstd -19` | about 1,057 GiB more (9.5%) | Estimate from the samples below |
 | Or compress with `xz -6` instead | about 1,189 GiB more (10.7%) | Estimate from the samples below |
-| Both steps together | 11,870 → about 10,000 GiB (16%) | |
+| Both steps together | 11,871 → about 10,000 GiB (16%) | |
 
 For every file in all 93 repos the same two steps save 5.1% and then about 6%.
 The share is lower because most of those bytes are low-bit GGUF files.
@@ -449,6 +449,12 @@ All requests are anonymous. `{repo}` is `owner/name`.
 | `hub_scan` | `scan not finished` when `securityRepoStatus.scansDone` is false. `no issues reported` when `filesWithIssues` is empty. Otherwise each `path: level`. |
 | `data_date` | The day the API data of this row was fetched |
 
+The program refuses a value that it does not know. `essential` is `yes`, `no`
+or empty. `verified` is `verified` or `non-verified`. `one_build_file` is
+`whole repo` or names a build of the repo in `data/builds.csv`, with or
+without a folder in front of the name. The program finds the note `gated`
+in any letter case, with or without a space after the `;`.
+
 The rows are sorted in this order: `essential` rows first, then `rank_4tb`,
 then `category` (security-tuned, uncensored, stock), then `credibility`, then
 likes from high to low.
@@ -551,10 +557,13 @@ authors. Do not describe them as verified.
 
 `one_build_file` is chosen by a fixed rule. It is not a quality judgment.
 
-1. Take the `.gguf` files of 2 GiB or more. Drop a file when its name starts
-   with `mmproj` or `mtp`, or contains `draft`, `patch`, or `engram`.
+1. Take the `.gguf` files. Drop a file when its name starts with `mmproj` or
+   `mtp`, or contains `draft`, `patch`, or `engram`.
 2. Remove the shard suffix `-NNNNN-of-NNNNN` from each path. Files with the
-   same remaining path form one group.
+   same remaining path form one group. Drop a group when its files have less
+   than 2 GiB in total. The minimum is for the group and not for a file,
+   because the first shard of a split build can hold only metadata and have
+   a few MiB.
 3. With zero groups or one group, the build is the whole repo. Write
    `whole repo`, and `one_build_gib` equals `repo_size_gib`.
 4. Otherwise take the first tag in the list below that occurs in a group's file
@@ -592,7 +601,9 @@ Q3_K_M, Q3_K_XL, IQ3_XXS, IQ2_XS, IQ2_M, IQ2_XXS, Q2_0, IQ1_M
 8. Check the result: `data/models.csv` parses, every `repo_url` answers on the API,
    every link in this file resolves, and the 4 TB sum is within its limit.
 9. Run `cargo test --workspace`. The CSV files are compiled into the program,
-   and a test fails when a file is malformed or a model has no build.
+   and a test fails when a file is malformed, a model has no build,
+   `one_build_file` does not name a build of its model, or a split build
+   lacks a shard.
 
 ### 11.11 `family`, `arch` and `data/builds.csv`
 
@@ -640,10 +651,13 @@ family is `moe` when any of its repos meets one of these conditions:
 `data/files.csv` has one row per file of a build. Both files are generated. Do
 not edit them by hand.
 
-- `python3 tools/builds.py REPO ...` refreshes the rows of the named repos.
+- `python3 tools/builds.py REPO ...` refreshes the rows of the named repos. It
+  keeps the other rows, except those of a repo that is no longer in
+  `data/models.csv`, and it prints the name of each repo that it drops.
 - `python3 tools/builds.py` regenerates every row. It takes about three minutes.
 
-The script needs `curl` and makes anonymous requests only.
+The script needs `curl` and makes anonymous requests only. When a request
+fails, the script stops and changes neither file.
 
 | Column | Rule |
 |---|---|
@@ -674,14 +688,26 @@ demand: its source marks only this tensor kind for on-demand reading, and its
 default applies that to tensors above 4 GiB (`src/llama-model-loader.h`,
 `src/llama-model-loader.cpp`). The script reads the tensor list from the
 header of each GGUF file with HTTP range requests (`tools/gguf.py`). It does
-not download the file.
+not download the file. It reads the file at the commit in `revision`, and it
+reads at most the first 256 MiB.
+
+The script reads every GGUF file of a build that has 1 MiB or more, because
+each shard of a split build lists only its own tensors. Four split builds were checked shard by
+shard on 2026-12-11. In each one the first shard holds the metadata and at
+most three tensors. The three builds that have a table hold it in a later
+shard.
+
+A header cannot be read when the Hub answers 401 or 403 for the file, which
+happens for a gated repo, or when the file is not a valid GGUF file. A request
+that fails in another way, such as a time-out or the answer 429, stops the
+script.
 
 | `table_basis` | Meaning |
 |---|---|
 | `gguf header` | The table size was read from the headers of this build's files. |
 | `no table in gguf header` | The smallest build of the repo was read and has no such tensor. A repo holds one model, so its other builds have none either. |
 | `not gguf` | The build has no GGUF file. `table_gib` is 0. |
-| `assumed: smallest table measured in the family` | The header cannot be read, which happens for a gated repo. The value is the smallest table measured in another repo of the same family. The real table is that size or larger. |
+| `assumed: smallest table measured in the family` | The header cannot be read. The value is the smallest table measured in another repo of the same family. The real table is that size or larger. |
 | `header not readable` | The header cannot be read and no table was measured in the family. `table_gib` is 0. |
 
 State on 2026-12-11: 575 builds. 99 have a measured table, 426 have no table,
@@ -708,8 +734,8 @@ and model family. An engine can have several rows for one family.
 | `family` | A `family` value from `data/models.csv`, or `*` for every family |
 | `formats` | The build formats the row covers, separated by `;` |
 | `publishers` | The publishers whose files the engine loads, separated by `;`. A publisher is the part of the repo id before the slash. `*` means every publisher. |
-| `apple` | `yes` when the engine documents these files on Apple Silicon |
-| `cpu_only` | `yes` when the engine documents these files without a GPU |
+| `apple` | `yes` when the engine documents these files on Apple Silicon. Otherwise `no` or empty. The program refuses any other text. |
+| `cpu_only` | `yes` when the engine documents these files without a GPU. Otherwise `no` or empty. The program refuses any other text. |
 | `methods` | The methods of section 12.1 that the engine offers for these files, separated by `;`. Empty when it only loads them. |
 | `source` | The document that states this |
 
@@ -768,7 +794,11 @@ Memory a model can use:
 |---|---|---|
 | CPU and GPU share one memory pool (Apple Silicon, or `--shared`) | RAM minus 8 GiB | none |
 | GPU with its own memory | GPU memory minus 1.5 GiB for a card of up to 16 GiB, minus 1 GiB for a larger card | RAM minus 6 GiB |
-| No GPU | RAM minus 6 GiB, used in place of GPU memory | none |
+| No GPU, or a GPU whose memory is not above the GPU reserve | RAM minus 6 GiB, used in place of GPU memory | none |
+
+A GPU whose memory is not above the GPU reserve has no usable memory. The
+machine then counts as a machine without a GPU: an engine that needs a GPU is
+not named for it, and the report says that the models run on the CPU.
 
 Every build also needs memory for the context cache and compute buffers: 2 GiB
 by default. `--reserve`, `--gpu-reserve` and `--context` replace the three
@@ -841,7 +871,7 @@ documentation, each with the hardware it names.
   a model.
 - **GPU vendor and generation are not checked.** An engine row can need an
   NVIDIA card of a certain generation. The command knows only whether the
-  machine is an Apple Silicon Mac, has a GPU, or has none.
+  machine is an Apple Silicon Mac, has a GPU with usable memory, or has none.
 - **Engine memory can differ from file size.** Section 12.5 shows one EXL3
   build that needs more memory in Project Maya than its files take.
 - **One repo lacks its table.** The GGUF shards of
@@ -855,9 +885,24 @@ documentation, each with the hardware it names.
   and shared-memory machines other than a Mac, pass `--vram` or `--shared`.
   Windows is not supported: no release is built for it, and the program
   has no code for it.
+- **The memory of several cards is added up.** An AMD card whose memory is
+  not above 1.5 GiB, the GPU reserve of a small card, is left out of the sum,
+  because it has no usable memory by itself. This keeps an integrated GPU
+  with a small memory carve-out out of the sum. An integrated GPU with a
+  larger carve-out is still added to the other cards. AMD cards are not
+  counted when `nvidia-smi` reports a card.
+- **A system tool has 10 seconds.** The program runs `sysctl`, `nvidia-smi`,
+  `df` and `mount` to detect the machine and its disks. A tool that does not
+  end in that time is stopped, and its value counts as not detected. The
+  limit is there for a `df` on a network disk that does not answer.
 - **Not every path was run.** The command was run on macOS with Apple Silicon,
-  and on Linux without a GPU. The GPU detection on Linux follows the
-  documentation of the drivers and was not run.
+  and on Linux without a GPU. The owner of the project ran it on 2026-12-11
+  on a Linux laptop with a GPU, and reports that it works. Which of the two
+  detection paths that was, NVIDIA or AMD, is not recorded here: the other
+  one follows the documentation of its driver and was not run. On a Mac the command reads
+  `sysctl -n hw.optional.arm64` to find Apple Silicon, so that the x86_64
+  build finds it too. That request prints `1` under Rosetta on an Apple M4
+  Pro. The x86_64 build itself was not run, and no Intel Mac was tested.
 - **The safetensors row is not checked per repo.** It says vLLM and SGLang
   load every safetensors build, because the lab model cards name those
   servers.
@@ -879,7 +924,7 @@ environment variable is set. The file starts with comment lines that describe
 the device, followed by CSV:
 
 ```text
-# sea-oracle saved list, version 2
+# sea-oracle saved list, version 2, sea-oracle 0.0.3
 # device: Apple M4 Pro
 # os: macos
 # arch: aarch64
@@ -893,6 +938,11 @@ the device, followed by CSV:
 list,model,build_file,fit,memory_gib,engines
 essential,JonathanColetti/Qwen3.8-27B-Uncensored-GGUF,Qwen3.8-27B-Uncensored-noMTP-IQ4_XS.gguf,native,14.0,llama.cpp
 ```
+
+The first line names the version of the program that wrote the file. The
+list holds builds of the catalogue of that version, and another version can
+have other builds, so `download` reads only a list of its own version and
+asks for `sea-oracle analyse` otherwise.
 
 | Device line | Meaning |
 |---|---|
@@ -997,25 +1047,73 @@ rows.
   file of FAT32, and 2^64 - 1 bytes for exFAT
   ([File System Functionality Comparison](https://learn.microsoft.com/en-us/windows/win32/fileio/filesystem-functionality-comparison),
   read on 2026-12-11). The file system of the location is the one that
-  `df -P -k` names for it.
+  `df -P -k` names for it. `update` makes the same check for the files that
+  it is about to fetch.
 - **Paths.** A path from the catalogue that has `..`, a root or a backslash is
-  refused, so that no file is written outside the location.
-- **Space.** The command stops before it starts when the files still to fetch
-  are larger than the free space of the location.
+  refused, so that no file is written outside the location. A path with an
+  ASCII control character, such as a line break or a tab, is refused too. A
+  path is written into the config that `curl` reads line by line, where a
+  line break would end the value and start another option, such as a second
+  output file. It is also written into the record, where a line break would
+  start a new row. The same rule holds for a repo id.
+- **Values for `curl`.** Every address and file name in the config of `curl`
+  is written in double quotes, with a backslash, a quote, a line break, a
+  carriage return and a tab as the sequences `\\`, `\"`, `\n`, `\r` and
+  `\t`, which `curl` reads inside double quotes (curl manual, `--config`).
+  So a location that the user names with such a character stays one value.
+  Checked on 2026-12-11 with curl 8.7.1: a value with a raw line break made
+  `curl` write a second file from a second address, and the same value with
+  `\n` gave one file with the line break in its name.
+- **Space.** The command stops before it starts when the bytes still to write
+  are more than the free space of the location. For a file that is not
+  there, these are its size less the data that an earlier run left: the
+  `.part` file, or the data of a torrent in `.torrents` (section 13.11),
+  whichever is larger. A download that was stopped can therefore continue on
+  a location that has room for the rest only. For the data of a torrent, the
+  space that the file occupies is counted and not its length, because the
+  torrent client gives a file its full length before the data arrives.
+  `update` makes a check of its own (section 13.7).
+- **One command at a time.** `download` and `update` lock the file `.lock`
+  of the location while they fetch, and read the record again under the
+  lock. A second command that writes to the same location stops with a
+  message. Two commands would each save their own copy of the record, and
+  the rows of one would be lost. The system releases the lock when the
+  command ends in any way. On a file system without locks, the location is
+  used without one. `verify` and `seed` only read and take no lock.
 - **Resume.** The data is written to a file ending in `.part`. A file that is
   already complete is skipped, and a partial file is continued. An
-  interrupted download can be run again.
+  interrupted download can be run again. A partial file that is larger than
+  the file is removed before the file is fetched, because it cannot be
+  continued: for a request that starts after the end of a file, Hugging Face
+  answered HTTP 416 and `curl` left the partial file as it was (measured on
+  2026-12-11 with curl 8.7.1).
 - **Check.** The `.part` file gets the name of the file only when its size
   equals `bytes` and its SHA-256 equals `sha256` in `data/files.csv`. Data
   with another SHA-256 is removed and the file is reported as failed, so that
   the next run fetches it again. A file without a recorded SHA-256 is checked
-  by size only. A file that was already there is not hashed again.
+  by size only. A file that was already there is not hashed again. The data
+  is synced to the disk before it gets the name, so that a power cut cannot
+  leave a file with the right name and size and without its data.
+- **No data for 120 seconds.** `curl` has no limit for a connection that
+  stays open and sends nothing. The command watches the bytes on disk, and
+  stops `curl` when they do not grow for 120 seconds. The files that were
+  being fetched are reported as failed, their `.part` files stay, and the
+  next run continues them.
+- **Failed files.** A failed file is reported with its reason, including the
+  error of the system, such as "No space left on device". For the exit codes
+  of `curl` that a download meets most often (6, 7, 18, 23, 28, 35, 56, 60),
+  the line says what the code means (curl manual, "EXIT CODES").
 - **Record.** The files are written to the record of the location (section
   13.5).
 - **Program.** `curl` does the transfers. It must be version 7.75 or newer:
   the command uses `--parallel`, which `curl` has since 7.66, and the
   `exitcode` value of `--write-out`, which it has since 7.75 (curl manual,
-  "Added in").
+  "Added in"). `download` and `update` read the version from
+  `curl --version` before they fetch, and stop for an older one. `curl` is
+  started with `-q` as its first argument, so it does not read `~/.curlrc`,
+  whose options could change the output that the command parses (curl
+  manual, `--disable`). A proxy is still taken from the environment
+  variables that `curl` reads.
 - **Small files together.** A file under 32 MiB is a small file. When a build
   has two or more of them, they are fetched first, by one `curl` process that
   fetches up to eight files at the same time. A file of 0 bytes is created
@@ -1063,12 +1161,18 @@ publisher/model,whole repo,292bf1efc06ba39567da7351f2ad7a522afa3959,config.json,
 
 - **No path of the machine.** The record holds only paths inside the
   location. A location on a disk that is moved to another machine still
-  describes its own content. A path of the record that has `..`, a root or a
-  backslash is refused, as for the catalogue.
+  describes its own content. A path of the record that has `..`, a root, a
+  backslash or a control character is refused, as for the catalogue.
 - **When it is written.** `download` records the files of a build before it
   fetches the build, and again after it. A download that is interrupted leaves
   a record, so `verify` reports the files that are missing. `update` records a
   file when it has replaced it.
+- **How it is written.** The text goes to the file `installed.csv.part`,
+  which then takes the name `installed.csv`. A command that is stopped while
+  it writes, and a disk that is full, leave the record as it was. The saved
+  list, the saved likes and the torrent file of a repo are written in the
+  same way. The data is not synced to the disk before the rename, so a power
+  cut at that moment is not covered.
 - **The SHA-256 of a file in Git LFS** is the value that Hugging Face
   publishes. `download` compares it before the file gets its name.
 - **The SHA-256 of any other file** is computed from the downloaded file on
@@ -1084,6 +1188,13 @@ publisher/model,whole repo,292bf1efc06ba39567da7351f2ad7a522afa3959,config.json,
   and records them. A file in Git LFS gets the SHA-256 of the catalogue
   without being hashed, and `verify` then checks it.
 - **Another version.** A file without the version line is refused.
+- **Written as a whole.** The record is written to `installed.csv.part`,
+  synced to the disk, and then renamed, so a command that is stopped or a
+  full disk leaves the record as it was. The saved list and the saved likes
+  are written in the same way.
+- **Control characters.** A row with a control character in a field is
+  refused, for the record, the saved list and the saved likes. Such a file
+  can come from another machine on a disk, and its texts are printed.
 
 ### 13.6 Checking the files again
 
@@ -1099,14 +1210,21 @@ fetched file: the size first, and then the SHA-256 when the record has one.
 | `wrong size` | The file does not have the recorded size. |
 | `wrong SHA-256` | The file has the recorded size and another SHA-256. |
 
-The command ends with exit code 1 when a file is missing or wrong. It only
+A file that cannot be read, for example for a missing permission, counts as
+failed with the error of the system as its reason, and the other files are
+still checked.
+
+The command ends with exit code 1 when a file is missing, wrong or not
+readable. `verify`, `update` and `seed` also end with exit code 1 when the
+location is not a folder, so that a path with a typing error or a disk that
+is not attached does not pass as "nothing to check". It only
 reads. To repair, delete a file with a wrong size or SHA-256 and run
 `sea-oracle download` again. `download` skips a file that is there with the
 right size, so it does not replace a file with a wrong SHA-256 by itself.
 
 The SHA-256 that Hugging Face publishes is the value `lfs.sha256` of its API,
-which is present for the files that the Hub stores with Git LFS. Of the 3,633
-files in `data/files.csv`, 2,844 have it. The other 789 are small files such
+which is present for the files that the Hub stores with Git LFS. Of the 3,656
+files in `data/files.csv`, 2,867 have it. The other 789 are small files such
 as configs and tokenizers. The largest of them has 9.5 MiB, and together they
 have 262 MiB, which is 0.001% of the bytes. For these files the record holds
 the SHA-256 that was computed when the file was downloaded.
@@ -1131,7 +1249,10 @@ The command works in these steps:
    `GET https://huggingface.co/api/models/{repo}?blobs=true`. The fields used
    are `sha`, which is the newest commit, `lastModified`, and for each entry
    of `siblings`: `rfilename`, `size`, `lfs.sha256` and `blobId`. The requests
-   are sent one after the other.
+   are sent one after the other. A redirect is followed: for a repo that
+   moved to another id, Hugging Face answers HTTP 307 with the new address
+   (measured on 2026-12-11 with `gpt2`, which is now
+   `openai-community/gpt2`).
 3. **Compare each recorded file by its hash**, and not by the commit. A
    commit that changes no file of a build is no change for that build.
    - A file with `lfs.sha256` is compared with the `sha256` of the record.
@@ -1161,7 +1282,16 @@ The command works in these steps:
    the newest commit into a file ending in `.part`. It takes the place of the
    old file only when it has the listed size, and the listed SHA-256 or, for
    a file without one, the listed Git blob id. The old file is not kept. The
-   record is written after each file. The files come from Hugging Face over
+   record is written after each file. Before the user is asked, the command
+   stops when the location has too little free space, or when it is on a FAT
+   file system and one of the files has 4 GiB or more (section 13.4). A new
+   file is complete before the old one is removed, and the old one is
+   removed before the next file is fetched. The space that is needed is
+   therefore the largest sum, over the files in the order of the fetches, of
+   the new file and the growth of the files before it, and not the sum of
+   all new files: three changed files of 20 GiB each, of the same size as
+   before, need 20 GiB. While it fetches, the command holds the lock of the
+   location (section 13.4). The files come from Hugging Face over
    HTTPS, also for a build that `download` fetched by torrent: the record
    does not hold the source of a file, and `update` reads no torrent. When a
    replaced file has 32 MiB or more and a SHA-256, the torrent file of the
@@ -1175,11 +1305,6 @@ The command works in these steps:
 | `incomplete` | No file is to fetch, and at least one recorded file is not on disk. This is the state after a download that did not finish. Run `sea-oracle download` for the build again. |
 | `removed upstream` | No file is to fetch, no file is missing, and at least one file is no longer in the repo. |
 | `not reachable` | The files of the repo could not be listed. |
-
-Under a build, each file that is not the same has a line: `changed`, `new`,
-or `removed`. A removed file keeps its local copy and its row in the record.
-The missing files are counted and not listed, because an interrupted download
-can leave many. `verify` lists them.
 
 Under a build, each file that is not the same has a line: `changed`, `new`,
 or `removed`. A removed file keeps its local copy and its row in the record.
@@ -1361,6 +1486,15 @@ The torrents come from the index [pirateface.co](https://pirateface.co),
 which the command asks each time a download starts. There is no list of
 torrents in the catalogue.
 
+**When the index is asked.** After the plan, the command prints a notice: it
+names the index, and says that the index sees the address of the machine and
+the names of the repos, and that peers see the address. The index is asked
+only after that notice and after the user answered the question, or passed
+`--yes`, or accepted the selection screen. `--dry-run` does not ask it, and
+neither does a download that the user declines. The lines that say which
+builds come by torrent are therefore printed after the question, and not in
+the plan.
+
 **The request.** One request for each repo, to the search path of the index:
 
 ```text
@@ -1372,6 +1506,14 @@ finds: the repo, the size, the number of seeders and the magnet link. Up to
 8 requests run at the same time, each with a limit of 10 seconds, and the
 first request without an answer ends all of them. A repo without an answer
 has no torrent.
+
+`curl` writes each answer to its own file, in a folder that is made for one
+lookup in the folder for temporary files and removed after it. On Linux that
+folder is shared by all users. So the folder of a lookup is made with a call
+that fails when the name exists, also as a link, and its name holds the
+process id and the time in nanoseconds. A folder that another user made in
+advance is therefore never written to, and when the folder cannot be made,
+the lookup gives no torrent.
 
 A line is kept when it lists the repo itself, or a copy of it (see below).
 Of the lines that are kept, one torrent is taken: a torrent with a seeder
@@ -1404,13 +1546,17 @@ redistribution. A torrent of a gated repo would go around the access request
 of its publisher. A repo that does not qualify is not named to the index.
 
 **Which files.** Only a file of 32 MiB or more with a SHA-256 in the catalogue
-or the record. A build is marked `by torrent` when the index lists a torrent
+or the record. A build has a line `by torrent` when the index lists a torrent
 of its repo, or of a copy of it, with at least one seeder. Whether that
 torrent holds the files of the build is known only when its file list has
 arrived. The commit of the torrent is not compared: the SHA-256 decides.
 
 **A torrent is only a transport.** The data of a torrent goes to the folder
-`.torrents/INFOHASH` of the download location. A complete file is then
+`.torrents/PUBLISHER/NAME` of the download location, which is named after
+the repo and not after the torrent. When the index lists another torrent of
+the repo later, that torrent checks the data that is there against its own
+piece hashes and continues it, and no folder of an old torrent is left
+behind. A complete file is then
 treated as a file that `curl` completed: it gets its name only when it has
 the size and the SHA-256 of its transfer (section 13.4). The piece hashes of
 the torrent are not what a file is accepted by, so an index, a peer or a
@@ -1429,8 +1575,15 @@ cases:
 `--no-torrent` turns the torrents off.
 
 **Resume.** An interrupted torrent leaves its data in `.torrents`. The next
-run checks that data and continues. The folder is removed when the files of
-the build are there.
+run checks that data and continues. The folder of a repo is removed when the
+files of the build are there.
+
+**Text from the index and from peers.** The owner of a copy is printed. A
+line of the index whose repo id holds a control character is not a torrent
+of the repo, and the control characters in an error text of the torrent
+client are replaced by spaces, so that neither can change what the terminal
+shows. A file path with a control character is refused like a path that
+leaves the location (section 13.4).
 
 **Upload.** While a torrent downloads, the command uploads its pieces to
 other peers. `--no-seed` turns that off. It opens no port for this.
@@ -1572,6 +1725,8 @@ closes, the lines are printed to the terminal in their order.
 | `q` or Ctrl-C | Stop the command |
 | `d` | Detach: close the screen. The command goes on and prints its lines to the terminal. |
 
+`q` and `d` count in both cases, and only without Ctrl or Alt.
+
 **When there is a screen.** The output and the input are a terminal, `TERM`
 is not `dumb`, the window has at least 50 columns and 14 rows, and `--plain`
 is not given. A window of less than 72 columns or 22 rows has no logo. The
@@ -1584,9 +1739,19 @@ every process of the process group, which is what the terminal does for
 Ctrl-C without a screen ([POSIX, `kill`](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/kill.html):
 a process id of 0 means the process group of the caller). `download` and its
 `curl` end as they do without a screen: a partial file stays and the next
-run continues it. `seed` ends its session and exits with code 0. When `kill`
-cannot be run, or the command still runs 10 seconds later, the program exits
-with code 130.
+run continues it. `seed` ends its session and exits with code 0. The signal
+is sent with `sh -c 'kill -INT 0'`, because `kill` is built into the shell
+and the program of that name is not on every system. When no shell can be
+run, or the command still runs 10 seconds later, the program exits with code
+130.
+
+**A signal or a panic.** For SIGTERM and SIGHUP, as from `kill PID`, from
+`timeout` or from a closed SSH session, the program first closes the screen,
+puts the terminal back and prints the lines of the screen, and then ends as
+the signal asks. A panic does the same before its message is printed, so
+that the message is not lost with the alternate screen. The selection screen
+and the token prompt put the terminal back in the same way. SIGINT is not
+handled: on a screen, Ctrl-C is a key.
 
 **Detach.** The screen closes and the terminal is as before. The command
 runs on in the same terminal, with the output of `--plain`. It is not moved
@@ -1606,8 +1771,14 @@ by 30 and 45 by 12, and the screen of `seed` with `q`. After each stop no
 
 Limits:
 
-- **A stop needs the program `kill`.** Without it the program exits, and a
-  `curl` process that runs then goes on until its file is complete.
+- **A stop needs a shell.** Without `sh` the program exits, and a `curl`
+  process that runs then goes on until its file is complete. The same holds
+  for SIGTERM that is sent to the program alone: its `curl` is not stopped.
+- **Checked on 2026-12-11 in a pseudo-terminal on macOS:** SIGTERM and SIGHUP
+  with the screen of `download` and with the selection screen open. Each
+  time the alternate screen was left, the cursor was shown, echo and line
+  input were on again, and the program ended by the signal. A panic with a
+  screen open was not run.
 - **The screen was not looked at in a real terminal program**, only as the
   text and the colour codes that the program wrote.
 - **Detach does not free the terminal.** A command that must outlive its

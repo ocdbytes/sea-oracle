@@ -27,19 +27,18 @@ use oracle_core::catalogue::{Build, Catalogue};
 use oracle_core::download::{self, Token, Transfer};
 use oracle_core::fit;
 use oracle_core::hardware::{self, Hardware};
-use oracle_core::installed::Installed;
+use oracle_core::installed::{self, Installed};
 use oracle_core::store::SavedList;
-use oracle_core::update::{self, Change, Kind, Listing, Unreachable};
+use oracle_core::update::{self, Change, Kind, Listing, Status, Unreachable};
 
-use super::download::{confirm, file_size, fit_text, gib, obtain_token};
+use super::download::{check_destination, confirm, file_size, gib, obtain_token, screen};
 use super::progress::Meter;
-use super::verify::NO_RECORD;
-use super::{Result, plural};
+use super::{Result, failed_files, load_record, plural, with_causes};
 use crate::paths;
 use crate::style::{Painter, Style};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     #[command(flatten)]
     location: paths::Location,
 
@@ -57,33 +56,6 @@ pub struct Args {
     /// Do not ask before the files are replaced
     #[arg(long)]
     yes: bool,
-}
-
-/// The state of one downloaded build, compared with Hugging Face.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Status {
-    /// Every file is the one on Hugging Face.
-    UpToDate,
-    /// At least one file has to be fetched.
-    Changed,
-    /// Nothing has to be fetched, and at least one file is not on disk.
-    Incomplete,
-    /// Nothing has to be fetched, and at least one file left the repo.
-    RemovedUpstream,
-}
-
-impl Status {
-    fn of(changes: &[Change]) -> Self {
-        if changes.iter().any(|change| change.transfer().is_some()) {
-            Self::Changed
-        } else if changes.iter().any(|change| change.kind() == Kind::Missing) {
-            Self::Incomplete
-        } else if changes.iter().any(|change| change.kind() == Kind::Removed) {
-            Self::RemovedUpstream
-        } else {
-            Self::UpToDate
-        }
-    }
 }
 
 /// The number of builds with each state.
@@ -190,6 +162,8 @@ fn describe(changes: &[Change], listing: &Listing, paint: Painter) -> Vec<String
             );
             head(Style::YELLOW, "changed", rest)
         }
+        // A state that a later version of the core adds.
+        _ => head(Style::YELLOW, "not compared", String::new()),
     }];
     for change in changes {
         let size = |bytes: Option<u64>| file_size(bytes.unwrap_or(0));
@@ -261,12 +235,13 @@ fn fit_warning(
         fit::fit_of(catalogue, hw, model, &sized, *context)
     };
     let (old, new) = (fit_with(before), fit_with(after));
+    let text = |fit| screen::status(Some(fit)).1;
     (new > old).then(|| {
         format!(
             "With {} the build fits worse on this machine. Before: {}. After the update: {}.",
             gib(after),
-            fit_text(old),
-            fit_text(new)
+            text(old),
+            text(new)
         )
     })
 }
@@ -285,6 +260,7 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
     let builds = installed.builds();
     let mut repos: Vec<&str> = Vec::new();
     for build in &builds {
+        // invariant: `Installed::builds` returns no empty build.
         if !repos.contains(&build[0].model()) {
             repos.push(build[0].model());
         }
@@ -305,6 +281,7 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
 
     let (mut plans, mut tally) = (Vec::new(), Tally::default());
     for build in &builds {
+        // invariant: as above, a build has a first file.
         let (model, build_file) = (build[0].model(), build[0].build_file());
         outln!(
             "{}  {}",
@@ -363,6 +340,7 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
                         .collect(),
                 });
             }
+            _ => {}
         }
     }
     Ok((plans, tally))
@@ -433,7 +411,8 @@ fn execute(
                 }
                 Err(error) => {
                     failed += 1;
-                    outln!("  {} {error}", paint.paint(Style::RED, "failed:"));
+                    let reason = with_causes(&error);
+                    outln!("  {} {reason}", paint.paint(Style::RED, "failed:"));
                 }
             }
         }
@@ -447,19 +426,14 @@ fn execute(
 ///
 /// Returns an error when the location is not known, the record cannot be
 /// read or written, a build could not be checked, the location has too
-/// little free space, the token is refused or a file failed.
-pub fn run(args: &Args, paint: Painter) -> Result<()> {
+/// little free space or cannot hold a file of the size of a new file, the
+/// token is refused or a file failed.
+pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     let root = args.location.path()?;
-    let mut installed = Installed::load(&root)?;
-    outln!(
-        "{}{}",
-        paint.paint(Style::DIM, "Location  "),
-        paths::display(&root, paths::env)
-    );
-    if installed.files().is_empty() {
-        outln!("{NO_RECORD}");
+    let Some(installed) = load_record(&root, paint)? else {
         return Ok(());
-    }
+    };
+    download::check_curl()?;
     let (plans, tally) = check(&installed, &root, paint)?;
     outln!(
         "\n{} changed, {} up to date, {} incomplete, {} removed upstream, {} not reachable.",
@@ -473,23 +447,21 @@ pub fn run(args: &Args, paint: Painter) -> Result<()> {
         return tally.problems();
     }
 
-    let count: usize = plans.iter().map(|plan| plan.transfers.len()).sum();
-    let bytes: u64 = plans
+    let sizes: Vec<u64> = plans
         .iter()
         .flat_map(|plan| &plan.transfers)
         .map(Transfer::bytes)
-        .sum();
+        .collect();
+    let (count, bytes) = (sizes.len(), sizes.iter().sum());
     outln!("To fetch: {}, {}.", plural(count, "file"), file_size(bytes));
-    // A new file is complete before the old one is removed, so the location
-    // needs room for all new files.
-    let short = hardware::free_disk(&root).is_some_and(|free| Gib::from_bytes(bytes as f64) > free);
-    if short {
-        let text = format!("The location has too little free space for {}.", gib(bytes));
-        if !args.dry_run {
-            return Err(text.into());
-        }
-        outln!("{}", paint.paint(Style::RED, text));
-    }
+    let needed = update::space_needed(
+        plans
+            .iter()
+            .flat_map(|plan| &plan.transfers)
+            .map(|transfer| (transfer.bytes(), transfer.bytes_in_place())),
+    );
+    let free = hardware::free_disk(&root);
+    check_destination(&root, &sizes, needed, free, "", args.dry_run, paint)?;
     if args.dry_run {
         outln!("Dry run: nothing was changed.");
         return tally.problems();
@@ -507,20 +479,14 @@ pub fn run(args: &Args, paint: Painter) -> Result<()> {
         .with_hf_token
         .then(|| obtain_token(paint))
         .transpose()?;
+    // The record is read again under the lock: another command may have changed it.
+    let _lock = installed::lock(&root)?;
+    let mut installed = Installed::load(&root)?;
     let (fetched, failed) = execute(&plans, token.as_ref(), &root, &mut installed, paint)?;
     outln!("\n{fetched} fetched and checked, {failed} failed.");
     if failed > 0 {
-        let hint = if token.is_none() {
-            " A gated repo needs --with-hf-token."
-        } else {
-            ""
-        };
-        return Err(format!(
-            "{failed} of {count} files failed.{hint} Each failed line above gives the reason. \
-             The old files of the failed lines are still in place. Run the command again when \
-             it is fixed."
-        )
-        .into());
+        let note = "The old files of the failed lines are still in place. ";
+        return Err(failed_files(failed, count, token.is_some(), note));
     }
     tally.problems()
 }

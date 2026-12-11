@@ -83,10 +83,29 @@ Rules:
   `serde_json`, for the answers of web APIs, `librqbit`, the BitTorrent
   client, `tokio`, the runtime that `librqbit` needs, and `anyhow`, the
   error type in the storage interface of `librqbit`. The command-line
-  crate has two: `clap`, for the command line, and `crossterm`, for the
+  crate has three: `clap`, for the command line, `crossterm`, for the
   selection screen, the live screen and for reading a token without showing
-  it. Do not write a hash function, a JSON parser or a network protocol by
-  hand. Do not add a dependency for something that a few lines can do.
+  it, and `signal-hook`, which `crossterm` already uses, for the signals
+  that end the program. Do not write a hash function, a JSON parser or a
+  network protocol by hand. Do not add a dependency for something that a
+  few lines can do.
+- **Files and `curl`.** A file that the program writes again and again goes
+  through `write_atomic` in `lib.rs` of the core crate, so that a stopped
+  command leaves the old file. A value in a `curl` config goes through
+  `download::quoted` or `download::request`, and a path from a repo or a
+  record through `Transfer::new`, which refuses a path that could leave the
+  location or that holds a control character. A command that writes to a
+  download location holds `installed::lock` meanwhile, and reads the record
+  again under it.
+- **Text from outside.** A text from the torrent index, from a peer, from a
+  file list of Hugging Face or from a file in the home folder or in a
+  location is printed only when it holds no control character. The core
+  refuses or cleans such a text where it is read: `csv::read`,
+  `mirror::parse`, `Transfer::new` and `torrent::failed`.
+- **The terminal.** A screen or a prompt that turns on raw mode calls
+  `commands::terminal_is`, and puts the terminal back with
+  `commands::restore_terminal`. `main` calls the same function for a panic
+  and for SIGTERM and SIGHUP.
 - **A torrent is only a transport.** Data from a torrent gets the name of a
   file only through `download::accept`, which checks the SHA-256 of the
   catalogue or the record. Keep every use of `librqbit` in `torrent.rs`.
@@ -100,7 +119,11 @@ Rules:
 Before you finish, run `cargo fmt --all`,
 `cargo clippy --workspace --all-targets -- -D warnings` and
 `cargo test --workspace`. The test workflow runs the same checks with the
-stable toolchain, on Linux and on macOS.
+stable toolchain, on Linux and on macOS. It also checks the workspace with
+the Rust version that `rust-version` in `Cargo.toml` names, the packages of
+`Cargo.lock` against the RustSec advisories with `cargo deny check
+advisories`, and the shell scripts with `shellcheck`. `docs/development.md`
+gives the commands.
 
 ## About these files
 
