@@ -14,7 +14,11 @@ use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
+use oracle_core::download::Progress;
+
 use super::download::file_size;
+use super::{live, plural};
+use crate::style::{Painter, Style};
 
 /// The time span over which the speed is averaged.
 const WINDOW: Duration = Duration::from_secs(10);
@@ -38,6 +42,9 @@ pub struct Meter {
     started: bool,
     /// The time and the bytes fetched in this run, oldest first.
     samples: VecDeque<(Instant, u64)>,
+    /// A short text that is drawn at the end of the line, such as the
+    /// number of peers of a torrent.
+    note: String,
     /// The number of characters of the line that is on the screen.
     drawn: usize,
     /// False when standard output is not a terminal.
@@ -53,8 +60,24 @@ impl Meter {
             earlier: 0,
             started: false,
             samples: VecDeque::new(),
+            note: String::new(),
             drawn: 0,
             enabled: std::io::stdout().is_terminal(),
+        }
+    }
+
+    /// Shows a report of the core for the files that are being fetched: the
+    /// bytes on disk and the peers on the line, and the start of the hash
+    /// check as a line of its own.
+    pub fn report(&mut self, progress: Progress, paint: Painter) {
+        match progress {
+            Progress::Received(bytes) => self.received(bytes),
+            Progress::Peers(peers) => self.note(plural(peers as usize, "peer")),
+            Progress::Checking => {
+                self.clear();
+                outln!("  {}", paint.paint(Style::DIM, "checking the SHA-256"));
+            }
+            _ => {}
         }
     }
 
@@ -111,7 +134,18 @@ impl Meter {
         // The speed is measured again for the next file. The time between
         // two files, when a file is hashed, is not download time.
         self.samples.clear();
+        self.note.clear();
         self.clear();
+    }
+
+    /// Sets the text that is drawn at the end of the line until the files
+    /// that are being fetched are finished, and redraws the line when the
+    /// text is new.
+    pub fn note(&mut self, text: String) {
+        if self.note != text {
+            self.note = text;
+            self.draw();
+        }
     }
 
     /// Removes the line from the screen, so that other text can be printed.
@@ -134,7 +168,16 @@ impl Meter {
         if !self.enabled || self.total == 0 {
             return;
         }
-        let text = line(self.finished + self.current, self.total, self.speed());
+        let done = self.finished + self.current;
+        let mut text = line(done, self.total, self.speed());
+        if !self.note.is_empty() {
+            text.push_str("  ");
+            text.push_str(&self.note);
+        }
+        // An open live screen shows the progress in its own place.
+        if live::progress(done, self.total, text.trim_start()) {
+            return;
+        }
         // A line that is wider than the window would wrap and could not be
         // drawn over.
         let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));

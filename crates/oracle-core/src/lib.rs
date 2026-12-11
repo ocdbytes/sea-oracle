@@ -30,8 +30,10 @@ pub mod download;
 pub mod fit;
 pub mod hardware;
 pub mod installed;
+pub mod mirror;
 pub mod popularity;
 pub mod store;
+pub mod torrent;
 mod units;
 pub mod update;
 

@@ -850,13 +850,14 @@ documentation, each with the hardware it names.
   `build_gib` does not count.
 - **Four builds use an assumed table size.** They are in two gated repos
   whose headers cannot be read without a login.
-- **Detection is partial.** The command detects memory on macOS, Linux and
-  Windows, NVIDIA GPUs through `nvidia-smi`, and AMD GPUs on Linux. For Intel
-  GPUs, AMD GPUs on Windows, and shared-memory machines other than a Mac,
-  pass `--vram` or `--shared`.
+- **Detection is partial.** The command detects memory on macOS and Linux,
+  NVIDIA GPUs through `nvidia-smi`, and AMD GPUs on Linux. For Intel GPUs
+  and shared-memory machines other than a Mac, pass `--vram` or `--shared`.
+  Windows is not supported: no release is built for it, and the program
+  has no code for it.
 - **Not every path was run.** The command was run on macOS with Apple Silicon,
-  and on Linux without a GPU. The GPU detection on Linux and the code for
-  Windows follow the documentation of those systems and were not run.
+  and on Linux without a GPU. The GPU detection on Linux follows the
+  documentation of the drivers and was not run.
 - **The safetensors row is not checked per repo.** It says vLLM and SGLang
   load every safetensors build, because the lab model cards name those
   servers.
@@ -864,9 +865,10 @@ documentation, each with the hardware it names.
 ## 13. Downloading
 
 `sea-oracle download` fetches builds from Hugging Face, from the list that
-`sea-oracle analyse` saves. `sea-oracle verify` checks the downloaded files
-again (section 13.6), and `sea-oracle update` fetches the files that changed
-on Hugging Face (section 13.7). The pages in [`docs`](docs/README.md) show the
+`sea-oracle analyse` saves. A large file comes by BitTorrent first when a
+torrent mirror holds it (section 13.11). `sea-oracle verify` checks the
+downloaded files again (section 13.6), and `sea-oracle update` fetches the
+files that changed on Hugging Face (section 13.7). The pages in [`docs`](docs/README.md) show the
 output and the options of each command.
 
 ### 13.1 The saved list
@@ -980,6 +982,22 @@ rows.
   change of the repo does not change what is downloaded.
 - **Location.** A file goes to `LOCATION/publisher/model/path`. The default
   location is `~/.sea-oracle/models`. `--dir` or the screen changes it.
+- **Attached disks.** `--disk NAME` sets the location to the folder
+  `sea-oracle/models` on the attached disk with that name, in `download`,
+  `verify`, `update` and `seed`. Without a name it takes the only attached
+  disk, and with several disks it lists them and stops. An attached disk is
+  a file system that is on a device (`/dev/...`), is not mounted read-only,
+  and is mounted below `/Volumes` (macOS) or below `/media`, `/run/media` or
+  `/mnt` (Linux). The mounts are read from `mount` on macOS and from
+  `/proc/mounts` on Linux. The name of a disk is the last part of its mount
+  point, compared without the case of ASCII letters.
+- **File size.** The command stops before it starts when the location is on
+  a FAT file system (`msdos` on macOS, `vfat` on Linux) and a file that is
+  still to fetch has 4 GiB or more. Microsoft gives 4 GiB as the largest
+  file of FAT32, and 2^64 - 1 bytes for exFAT
+  ([File System Functionality Comparison](https://learn.microsoft.com/en-us/windows/win32/fileio/filesystem-functionality-comparison),
+  read on 2026-12-11). The file system of the location is the one that
+  `df -P -k` names for it.
 - **Paths.** A path from the catalogue that has `..`, a root or a backslash is
   refused, so that no file is written outside the location.
 - **Space.** The command stops before it starts when the files still to fetch
@@ -1004,16 +1022,21 @@ rows.
   without a request. Measured with 24 files of 313 KiB together: 0.67 seconds
   per file with one `curl` process per file, and 0.05 seconds per file this
   way.
+- **Torrent first.** A large file of a repo that allows it is fetched by
+  BitTorrent first when a torrent holds it (section 13.11). The checks of
+  this section apply to that data too.
 - **One stream per large file.** Every other file is fetched alone, one after
   the other. Measured on 2026-12-11 on one connection, with 384 MiB of one
   GGUF file: 32 MiB per second with 1 stream, and 23, 28 and 29 MiB per second
   with 4, 8 and 16 connections. Two other download networks gave 26 and 28
   MiB per second on the same connection, so the connection was the limit. A
   faster connection was not measured.
-- **Progress.** `curl` draws nothing. On a terminal the command redraws one
-  line with the bytes done of the whole download, the speed of the last 10
-  seconds and the time that is left. No speed is shown while small files are
-  fetched. When the output is not a terminal, the line is not drawn.
+- **Progress.** `curl` draws nothing. The command shows the bytes done of
+  the whole download, the speed of the last 10 seconds and the time that is
+  left. No speed is shown while small files are fetched. On a terminal this
+  is part of the live screen (section 13.12). With `--plain`, and after the
+  user detached from the screen, it is one line that is redrawn in place.
+  When the output is not a terminal, the progress is not shown.
 
 ### 13.5 The record of downloaded builds
 
@@ -1102,8 +1125,8 @@ after the user confirms. Nothing is updated without this command.
 
 The command works in these steps:
 
-1. **Read the record** of the location (section 13.5). `--dir` gives another
-   location than `~/.sea-oracle/models`.
+1. **Read the record** of the location (section 13.5). `--dir` or `--disk`
+   gives another location than `~/.sea-oracle/models`.
 2. **List each repo** with one request and without a token:
    `GET https://huggingface.co/api/models/{repo}?blobs=true`. The fields used
    are `sha`, which is the newest commit, `lastModified`, and for each entry
@@ -1138,7 +1161,12 @@ The command works in these steps:
    the newest commit into a file ending in `.part`. It takes the place of the
    old file only when it has the listed size, and the listed SHA-256 or, for
    a file without one, the listed Git blob id. The old file is not kept. The
-   record is written after each file.
+   record is written after each file. The files come from Hugging Face over
+   HTTPS, also for a build that `download` fetched by torrent: the record
+   does not hold the source of a file, and `update` reads no torrent. When a
+   replaced file has 32 MiB or more and a SHA-256, the torrent file of the
+   repo is removed (section 13.11), because a torrent describes the files of
+   one commit.
 
 | State of a build | Meaning |
 |---|---|
@@ -1306,8 +1334,284 @@ Checked on 2026-12-11:
 - **An essential model can show a live credibility of `low`.** The
   `essential` flag is set by hand under section 11.8 and is not computed
   again from live numbers.
+- **`--disk` knows a disk only by its mount point.** It cannot tell an
+  external disk from an internal one, or a disk image from a disk. A disk
+  that is mounted in another folder, and a disk with a file system that the
+  system mounts through FUSE under another type name, are not covered: the
+  folder is then given with `--dir`, and the FAT check does not see a FAT
+  disk that is not named `msdos` or `vfat`.
+- **Not tested for `--disk`.** The list of disks of a Linux machine: the
+  parser was tested with sample lines of `/proc/mounts`, and `df -P -k` and
+  `/proc/mounts` were read in a container, but no disk was attached to a
+  Linux machine. A complete download to an attached disk: the plan and the
+  checks were run against an exFAT disk and a FAT32 disk image on macOS.
 - **Not tested.** A download or an update from a gated repo with access. A
   change that a publisher made: for the tests of `update`, the files and the
   record were changed on the test machine. A refusal of the likes requests by
-  Hugging Face: the fallback was tested with a stand-in for `curl`. Windows:
-  the free space of the location is not measured there.
+  Hugging Face: the fallback was tested with a stand-in for `curl`.
+
+### 13.11 Torrent mirrors
+
+A torrent is a second source for the large files of a build. It is used
+first when there is one, and Hugging Face is the fallback.
+
+**The source.** No model card of the catalogue names a torrent or a magnet
+link: 89 of the 93 cards were read on 2026-12-11, and the other 4 are gated.
+The torrents come from the index [pirateface.co](https://pirateface.co),
+which the command asks each time a download starts. There is no list of
+torrents in the catalogue.
+
+**The request.** One request for each repo, to the search path of the index:
+
+```text
+GET https://pirateface.co/s/ORG+NAME
+```
+
+The answer is plain text, with one line for each torrent that the search
+finds: the repo, the size, the number of seeders and the magnet link. Up to
+8 requests run at the same time, each with a limit of 10 seconds, and the
+first request without an answer ends all of them. A repo without an answer
+has no torrent.
+
+A line is kept when it lists the repo itself, or a copy of it (see below).
+Of the lines that are kept, one torrent is taken: a torrent with a seeder
+before one without, then the torrent under the id of the repo before a copy,
+then the torrent with more seeders.
+
+The `robots.txt` of the index disallows its `/api` paths for every client
+and allows the rest (read on 2026-12-11). No request goes to `/api`.
+
+**Copies.** A repo can be on the index only under another owner: a repo
+with the same name that another account uploaded. Its torrent is used when
+the repo itself has no torrent with a seeder, and the download plan names
+it. The name is compared without the letter case. That such a repo holds the
+same files is a guess from its name. A wrong guess costs time and cannot
+change what is accepted: a file is fetched only when the torrent holds it
+with the path and the size of the catalogue, and it gets its name only with
+the SHA-256 of the catalogue.
+
+**The file list comes from peers.** A magnet link holds the info-hash and
+the trackers of a torrent, and not its file list. When a download starts,
+the client asks the peers of the torrent for the list
+([BEP 9](https://www.bittorrent.org/beps/bep_0009.html)), and waits up to 30
+seconds. The library accepts a list only when it has the info-hash of the
+magnet link. A file of a build is then found in the list by its path and
+its size.
+
+**Which repos.** Only a repo whose `license` in `data/models.csv` is
+`apache-2.0` or `mit`, and that is not gated. Both licences allow
+redistribution. A torrent of a gated repo would go around the access request
+of its publisher. A repo that does not qualify is not named to the index.
+
+**Which files.** Only a file of 32 MiB or more with a SHA-256 in the catalogue
+or the record. A build is marked `by torrent` when the index lists a torrent
+of its repo, or of a copy of it, with at least one seeder. Whether that
+torrent holds the files of the build is known only when its file list has
+arrived. The commit of the torrent is not compared: the SHA-256 decides.
+
+**A torrent is only a transport.** The data of a torrent goes to the folder
+`.torrents/INFOHASH` of the download location. A complete file is then
+treated as a file that `curl` completed: it gets its name only when it has
+the size and the SHA-256 of its transfer (section 13.4). The piece hashes of
+the torrent are not what a file is accepted by, so an index, a peer or a
+torrent with other data costs time and cannot change what is accepted.
+
+**Fallback.** A file is fetched from Hugging Face as before in each of these
+cases:
+
+- The index does not answer, or lists no torrent of the repo with a seeder.
+- No peer gives the file list in 30 seconds.
+- The torrent does not hold a file with that path and size.
+- The torrent delivers no byte for 30 seconds. A torrent that delivers
+  slowly is not ended.
+- The data does not have the SHA-256 of the transfer.
+
+`--no-torrent` turns the torrents off.
+
+**Resume.** An interrupted torrent leaves its data in `.torrents`. The next
+run checks that data and continues. The folder is removed when the files of
+the build are there.
+
+**Upload.** While a torrent downloads, the command uploads its pieces to
+other peers. `--no-seed` turns that off. It opens no port for this.
+`sea-oracle seed` uploads the builds that are on disk. It reads the record
+of the location. It takes the torrent of a repo from the torrent file of
+the location (see below). Only for a repo without that file, it asks the
+index for the magnet link and peers for the file list. It seeds a file when
+the torrent holds it with the path and the size of the record, and the file
+passes the piece check of the torrent. It opens a port for peers and runs
+until Ctrl-C or `--minutes`. It reads the files where they are, through a
+storage that refuses every write, so it needs no hard links and no copy.
+
+**The torrent file.** `LOCATION/publisher/name.torrent` holds the file list
+of the torrent of a repo and the trackers of its magnet link, in the format
+of a `.torrent` file.
+
+- `download` writes it when at least one file from the torrent was accepted
+  by its SHA-256.
+- `seed` writes it when peers gave the file list and the files on disk pass
+  the check.
+- `update` removes it when it replaces a file of the repo that has 32 MiB
+  or more and a SHA-256, because the torrent describes the old file.
+- The data is written under the name `name.torrent.part` and then renamed.
+  An error while writing is ignored: the torrent is then asked for again.
+
+With the file, `seed` sends no request to the index and waits for no peer.
+It therefore also seeds a torrent that has no other peer online, and a
+location that was moved to another machine.
+
+**What others see.** The index learns the address of the user and the repos
+that are asked for. Peers, the trackers of a magnet link and the DHT learn
+the address and the torrent. No token is sent to any of them.
+
+**The client** is the library [`librqbit`](https://crates.io/crates/librqbit)
+9.1, in `crates/oracle-core/src/torrent.rs`. It speaks BitTorrent v1, and it
+reads the v1 part of a hybrid v1 and v2 torrent. It does not use the web
+seed that the magnet links name. It saves no state: the session state and
+the DHT state are turned off.
+
+Measured on 2026-12-11:
+
+- **Cover.** The search path was asked once for each of the 73 repos that
+  qualify, and all 73 requests were answered. 71 repos had a torrent under
+  their own id, and 43 of the 71 had a seeder. No id differed only in the
+  letter case, and no repo had more than one torrent under its id. How many
+  builds these torrents hold was not measured: that needs the file list of
+  each torrent from its peers. In an earlier run 12 of the 73 requests got
+  no answer.
+- **Copies.** 3 of the 73 repos had a torrent of a copy. For 2 of them the
+  repo itself had a torrent with a seeder. The third,
+  `HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive`, had no torrent
+  under its id and four copies, one of them with a seeder:
+  `Unrestricted/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive`. Its file
+  list held the `Q4_K_M` file of the catalogue with the same path and size.
+  The file from Hugging Face, without its last 64 MiB, passed the piece
+  check of that torrent. The rest came from its peers at 3 to 6 MiB per
+  second, and the file had the SHA-256 of the catalogue. The other repo
+  without a torrent under its id, `j4n4/Flux-35B-A3B-CyberAgent`, had no
+  copy.
+- **The torrent file.** After that download from the torrent of the copy,
+  the location held the torrent file of the repo, with 27 KiB. `seed`
+  started from it and seeded the file while the index could not be reached.
+- **The index.** A single request took 0.8 to 3.8 seconds. Some requests got
+  no answer in 10 seconds: 3 of 12 single requests, and 12 of the 76
+  requests of one run with 8 at a time, which took 56 seconds.
+- **The file list.** Peers gave it in about 1 second, in three runs with one
+  torrent.
+- **Speed.** With the torrent of
+  `mradermacher/Ornith-1.5-9B-uncensored-GGUF` (5.2 GiB, 5 to 8 seeders on
+  the index, 3 to 7 peers connected), the download ran at 0.1 to 10 MiB per
+  second in eight runs. Hugging Face gave 31 to 35 MiB per second for the
+  same file on the same connection.
+- **Check.** A file that had all but its last 64 MiB from Hugging Face got
+  the rest from peers and had the SHA-256 of the catalogue.
+- **Size.** The program grew from 2.4 MiB to 15.2 MiB, and the lock file
+  from 71 packages to 386. A build needs a C compiler, and the static Linux
+  build needs the one for musl.
+
+Limits:
+
+- **A torrent can be much slower than Hugging Face, and it is still used
+  first.** Only a torrent that delivers no byte for 30 seconds is left.
+- **A torrent without a peer online cannot be used for a download.** Its
+  file list comes from a peer. It can be seeded only when the location has
+  its torrent file.
+- **A build that came from Hugging Face has no torrent file** until `seed`
+  once gets the file list from a peer.
+- **A location holds one torrent file for a repo.** A later download of the
+  repo from another torrent replaces it. `seed` does not remove a torrent
+  file that the files on disk do not pass. The user deletes it to make
+  `seed` ask the index again.
+- **The torrent file is trusted as the record is.** It names the trackers
+  that `seed` announces to. Only files of the location that pass the piece
+  check of the torrent are uploaded, and no file is written.
+- **One torrent of a repo is tried.** A build that this torrent does not
+  hold comes from Hugging Face.
+- **A copy is found by its name only.** A copy with another name is not
+  found. A repo with the same name and other files costs the time until its
+  file list arrives.
+- **A file is matched by path and size before the download.** Other data
+  under the same path and size is found only by the SHA-256 after the
+  download, and the file is then fetched again from Hugging Face.
+- **Data of a torrent is not used by the fallback.** A file that falls back
+  starts again over HTTPS. The torrent data stays in `.torrents` until the
+  build is complete.
+- **The index is a third party, and the format of its answer is not
+  specified.** A changed answer gives no torrent, and the download uses
+  Hugging Face.
+- **`seed` checks all its data at every start**, which reads each file once.
+- **`update` does not use torrents.**
+- **Tested between two clients on one machine only.** A test of the code
+  seeds two files where they are from a torrent file, and a second client
+  gets the file list and both files from it over the loopback address. It
+  also covers a file that the torrent does not hold, and files with one
+  changed byte, which are not seeded.
+- **Not tested.** An upload to a peer on another machine: in three runs of
+  `seed` of one minute no peer asked for data. The removal of a torrent
+  file by `update`. A torrent whose peers give no file list.
+
+### 13.12 The live screen of `download` and `seed`
+
+On a terminal, `download` shows a screen while it fetches files, and `seed`
+while it seeds. The code is in `crates/oracle-cli/src/commands/live.rs`.
+
+**It is only a view.** The commands print the same lines as without it. A
+line goes to the lower part of the screen in place of the terminal, and the
+progress line and the state of `seed` go to the upper part. When the screen
+closes, the lines are printed to the terminal in their order.
+
+| Part | Content |
+|---|---|
+| Upper left | The logo, with a blue gradient from its top to its bottom |
+| Upper right | The command, the device and the location, what is being done, and for `download` a bar with the bytes done, the speed, the time left and the peers of a torrent |
+| Lower part | The last lines that the command printed |
+| Last row | The keys |
+
+| Key | Effect |
+|---|---|
+| `q` or Ctrl-C | Stop the command |
+| `d` | Detach: close the screen. The command goes on and prints its lines to the terminal. |
+
+**When there is a screen.** The output and the input are a terminal, `TERM`
+is not `dumb`, the window has at least 50 columns and 14 rows, and `--plain`
+is not given. A window of less than 72 columns or 22 rows has no logo. The
+size is read again for each drawing, at most ten times a second.
+
+**Stop.** The terminal is in raw mode while the screen is open, so Ctrl-C is
+read as a key and makes no signal. To stop, the screen closes, prints the
+lines and `Stopped.`, and then runs `kill -INT 0`. That sends `SIGINT` to
+every process of the process group, which is what the terminal does for
+Ctrl-C without a screen ([POSIX, `kill`](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/kill.html):
+a process id of 0 means the process group of the caller). `download` and its
+`curl` end as they do without a screen: a partial file stays and the next
+run continues it. `seed` ends its session and exits with code 0. When `kill`
+cannot be run, or the command still runs 10 seconds later, the program exits
+with code 130.
+
+**Detach.** The screen closes and the terminal is as before. The command
+runs on in the same terminal, with the output of `--plain`. It is not moved
+to the background.
+
+**Colours.** The gradient runs from the colour 130, 200, 255 to the colour
+40, 100, 235 (red, green, blue). A terminal that sets `COLORTERM` to
+`truecolor` or `24bit` gets these colours. Every other one gets six blues of
+the 256-colour palette: 117, 111, 75, 69, 33 and 27. `--color never` and
+`NO_COLOR` give a screen without colours.
+
+Checked on 2026-12-11 in a pseudo-terminal on macOS: the screen of
+`download` with files from Hugging Face and from a torrent, a download to its
+end, `q`, Ctrl-C, `d` followed by Ctrl-C, windows of 110 by 30, 80 by 20, 60
+by 30 and 45 by 12, and the screen of `seed` with `q`. After each stop no
+`curl` process was left.
+
+Limits:
+
+- **A stop needs the program `kill`.** Without it the program exits, and a
+  `curl` process that runs then goes on until its file is complete.
+- **The screen was not looked at in a real terminal program**, only as the
+  text and the colour codes that the program wrote.
+- **Detach does not free the terminal.** A command that must outlive its
+  terminal is started with `--plain` in `tmux` or with `nohup`.
+- **Not tested.** A change of the window size while the screen is open. The
+  screen of `seed` with `--minutes` and with `d`. Linux.
+

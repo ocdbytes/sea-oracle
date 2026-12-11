@@ -20,13 +20,17 @@
 # sea-oracle
 
 `sea-oracle` is a command-line tool for open-weight language models that are
-used for coding and security research. It does four things:
+used for coding and security research. It does five things:
 
 1. It lists the model builds that your machine can run, and how each one runs.
-2. It downloads the builds you choose from Hugging Face.
+2. It downloads the builds you choose, into a folder or onto an attached
+   disk: by BitTorrent when a torrent mirror holds them, and from Hugging
+   Face otherwise.
 3. It checks the downloaded files against the size and SHA-256 in its record.
 4. It fetches the files of a downloaded build again when the publisher
    changed them, after you confirm.
+5. It uploads downloaded builds to other peers by BitTorrent, when you start
+   it for that.
 
 It works from a catalogue of 93 model repos with 575 downloadable builds. The
 catalogue is in the `data` folder and is compiled into the program.
@@ -47,6 +51,7 @@ sea-oracle analyse    # list the builds that this machine runs
 sea-oracle download   # pick builds on a screen and fetch them
 sea-oracle verify     # check the downloaded files again
 sea-oracle update     # fetch the files that changed on Hugging Face
+sea-oracle seed       # upload the downloaded builds to other peers
 ```
 
 ## Documentation
@@ -55,9 +60,10 @@ sea-oracle update     # fetch the files that changed on Hugging Face
 | --- | --- |
 | [Install](docs/install.md) | The requirements, the install command and how to remove the program |
 | [`analyse`](docs/analyse.md) | Which builds this machine runs, and how |
-| [`download`](docs/download.md) | The selection screen, the options, gated repos and the token |
+| [`download`](docs/download.md) | The selection screen, the options, attached disks, torrent mirrors, gated repos and the token |
 | [`verify`](docs/verify.md) | Check the downloaded files again |
 | [`update`](docs/update.md) | Fetch the files that changed on Hugging Face |
+| [`seed`](docs/seed.md) | Upload downloaded builds to other peers by BitTorrent |
 | [Files on your machine](docs/files.md) | What `sea-oracle` writes, and where |
 | [Development](docs/development.md) | The project layout, the checks and the workflows |
 
@@ -73,8 +79,8 @@ This is an early version.
 - The memory figures are estimates from file sizes. The tool does not run a
   model and does not predict speed.
 - It was run on macOS with Apple Silicon, and on Linux without a GPU. The
-  detection of NVIDIA and AMD GPUs on Linux and the code for Windows follow
-  the documentation of those systems and were not run.
+  detection of NVIDIA and AMD GPUs on Linux follows their documentation and
+  was not run. Windows is not supported.
 
 ## Safety
 

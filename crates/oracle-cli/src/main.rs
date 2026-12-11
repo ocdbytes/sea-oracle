@@ -14,9 +14,13 @@ macro_rules! outln {
         outln!("")
     };
     ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        if let Err(error) = writeln!(std::io::stdout(), $($arg)*) {
-            $crate::stdout_failed(&error);
+        let text = format!($($arg)*);
+        // An open live screen shows the line, and prints it when it closes.
+        if !$crate::commands::live::log(&text) {
+            use std::io::Write as _;
+            if let Err(error) = writeln!(std::io::stdout(), "{text}") {
+                $crate::stdout_failed(&error);
+            }
         }
     }};
 }

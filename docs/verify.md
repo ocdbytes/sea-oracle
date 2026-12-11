@@ -35,6 +35,7 @@ right size, so it does not replace a file with a wrong SHA-256 by itself.
 | Option | Effect |
 |---|---|
 | `--dir PATH` | Location of the downloads. Default: `~/.sea-oracle/models`. |
+| `--disk [NAME]` | The folder `sea-oracle/models` on an attached disk, in place of `--dir`. See [An attached disk](download.md#an-attached-disk). |
 
 ## Notes
 

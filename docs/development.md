@@ -3,8 +3,9 @@
 ## Project layout
 
 ```text
-crates/oracle-core   The logic: catalogue, hardware, fit rules, saved list, downloads,
-                     record of downloads, updates, current likes
+crates/oracle-core   The logic: catalogue, hardware and attached disks, fit rules,
+                     saved list, downloads, record of downloads, updates, current
+                     likes, torrent mirrors, the BitTorrent client
 crates/oracle-cli    The `sea-oracle` binary, with one file or folder per command
 data/                The catalogue: five CSV files
 tools/               builds.py and gguf.py regenerate data/builds.csv and data/files.csv;
@@ -26,8 +27,15 @@ cargo test --workspace
 ```
 
 Set `SEA_ORACLE_HOME` to a temporary folder when you try a command, and pass
-`--dir` with a temporary folder to `download`, `verify` and `update`, so that
-a test does not write to your `~/.sea-oracle`.
+`--dir` with a temporary folder to `download`, `verify`, `update` and `seed`,
+so that a test does not write to your `~/.sea-oracle`.
+
+The BitTorrent library compiles C code, so a build from source needs a C
+compiler.
+
+One test of `torrent.rs` starts two BitTorrent clients and connects them
+over the loopback address of the machine. It uses no tracker and no other
+network, and takes about four seconds.
 
 ## Where a change goes
 
@@ -35,7 +43,7 @@ a test does not write to your `~/.sea-oracle`.
   `crates/oracle-cli`.
 - The rules of `analyse` are specified in
   [section 12 of `models.md`](../models.md#12-running-a-model-that-is-larger-than-memory),
-  and the rules of `download`, `verify` and `update` in
+  and the rules of `download`, `verify`, `update` and `seed` in
   [section 13](../models.md#13-downloading). Change the section together with
   the code.
 - When you change the options or the output of a command, change its page in
@@ -57,13 +65,21 @@ the program with `./install.sh --source` and runs `sea-oracle analyse` once.
 pushed. The tag must be the version in `Cargo.toml` with a `v` before it:
 
 ```sh
-git tag v0.0.1
-git push origin v0.0.1
+git tag v0.0.2
+git push origin v0.0.2
 ```
 
 The workflow runs the test workflow, builds the program for the four platforms
 of [Install](install.md), and publishes a release with one archive per
-platform, the SHA-256 file of each archive, and `install.sh`.
+platform, the SHA-256 file of each archive, and `install.sh`. When one build
+fails, nothing is published.
+
+To try the four builds before you push a tag, start the workflow by hand.
+Such a run publishes nothing:
+
+```sh
+gh workflow run release.yml
+```
 
 | Target | Runner |
 | --- | --- |
@@ -86,6 +102,7 @@ tools/package.sh aarch64-apple-darwin     # writes two files to dist/
 | `sea-oracle-TARGET.tar.gz.sha256` | The output of `shasum -a 256` for the archive |
 
 The Linux targets are the static ones, so that the program does not depend on
-the C library of the system.
+the C library of the system. Their build needs the C compiler for musl, which
+the release workflow installs as the package `musl-tools`.
 
 [Back to the documentation index](README.md)

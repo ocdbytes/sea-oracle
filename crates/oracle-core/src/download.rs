@@ -12,6 +12,8 @@
 //!   and compares the SHA-256 of the data with the catalogue. [`replace`]
 //!   does the same for a file that is already there, for an update.
 //!   [`fetch_all`] fetches several small files with one `curl` process.
+//!   [`fetch_by_torrent`] takes the data of large files from a torrent, and
+//!   checks it as the others do.
 //!   `curl` runs silent: the three functions report the bytes on disk as
 //!   [`Progress`], and the caller draws the progress.
 //! - [`check`] compares a file that is already on disk with its transfer.
@@ -38,6 +40,7 @@ use crate::Gib;
 use crate::catalogue::{Build, Catalogue, Category, Model, UnknownValueError};
 use crate::fit::Fit;
 use crate::store::{SavedBuild, SavedList};
+use crate::torrent;
 
 const HUB: &str = "https://huggingface.co";
 
@@ -290,6 +293,18 @@ pub enum DownloadError {
         /// The Git blob id of the downloaded data.
         found: String,
     },
+    /// The BitTorrent client could not start, or a torrent could not be
+    /// used.
+    Torrent {
+        /// What the client reported.
+        reason: String,
+    },
+    /// A torrent delivered no new data for some time, and the file is not
+    /// complete.
+    TorrentStalled {
+        /// The seconds without new data.
+        seconds: u64,
+    },
 }
 
 impl fmt::Display for DownloadError {
@@ -353,6 +368,10 @@ impl fmt::Display for DownloadError {
                  it was removed",
                 path.display()
             ),
+            Self::Torrent { reason } => write!(f, "the torrent could not be used: {reason}"),
+            Self::TorrentStalled { seconds } => {
+                write!(f, "the torrent delivered no data for {seconds} seconds")
+            }
         }
     }
 }
@@ -460,13 +479,19 @@ impl Transfer {
         self.sha256.as_deref()
     }
 
+    /// Returns true for a file that a torrent may deliver or seed: it has
+    /// [`SMALL_FILE`] bytes or more, and a SHA-256 to check the data with.
+    pub fn is_for_torrent(&self) -> bool {
+        self.bytes >= SMALL_FILE && self.sha256.is_some()
+    }
+
     /// Returns true when the target exists and has the recorded size.
     pub fn is_present(&self) -> bool {
         std::fs::metadata(&self.target).is_ok_and(|meta| meta.len() == self.bytes)
     }
 }
 
-fn encode_segment(segment: &str) -> String {
+pub(crate) fn encode_segment(segment: &str) -> String {
     let mut encoded = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -489,6 +514,25 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
         .components()
         .all(|part| matches!(part, Component::Normal(_)));
     (plain && !path.is_empty() && !path.contains('\\')).then(|| relative.to_owned())
+}
+
+/// Returns the torrent file of the repo `repo` in the download location
+/// `root`: `root/publisher/name.torrent`.
+///
+/// [`fetch_by_torrent`] writes the file, and `seed` reads it in place of an
+/// answer from peers.
+///
+/// # Errors
+///
+/// Returns [`DownloadError::UnsafePath`] when the repo id could leave
+/// `root`.
+pub fn torrent_file(root: &Path, repo: &str) -> Result<PathBuf, DownloadError> {
+    match safe_relative(repo) {
+        Some(_) => Ok(root.join(format!("{repo}.torrent"))),
+        None => Err(DownloadError::UnsafePath {
+            path: repo.to_owned(),
+        }),
+    }
 }
 
 /// Returns the address of the page of the repo `id` on Hugging Face.
@@ -576,10 +620,9 @@ impl Token {
         }
         let file = set("HF_TOKEN_PATH").map(PathBuf::from).or_else(|| {
             let home = set("HF_HOME").map(PathBuf::from).or_else(|| {
-                let cache = set("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| {
-                    let home = set("HOME").or_else(|| set("USERPROFILE"))?;
-                    Some(PathBuf::from(home).join(".cache"))
-                })?;
+                let cache = set("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| Some(PathBuf::from(set("HOME")?).join(".cache")))?;
                 Some(cache.join("huggingface"))
             })?;
             Some(home.join("token"))
@@ -643,7 +686,7 @@ pub fn token_is_accepted(token: &Token) -> Result<bool, DownloadError> {
     let config = format!(
         "url = {}\nsilent\noutput = {}\nwrite-out = \"%{{http_code}}\"\n{}",
         quoted(&url),
-        quoted(if cfg!(windows) { "NUL" } else { "/dev/null" }),
+        quoted("/dev/null"),
         auth(Some(token))
     );
     // The config asks curl to write the status code to standard output.
@@ -725,6 +768,8 @@ pub enum Progress {
     /// The data of a file is complete and its SHA-256 is being computed,
     /// which takes time for a large file.
     Checking,
+    /// A torrent has this many peers connected.
+    Peers(u32),
 }
 
 /// Returns the function that turns an error of the operating system into
@@ -1042,6 +1087,91 @@ pub fn fetch_all(
         }
     }
     Ok(slots)
+}
+
+/// Gives the complete data that a torrent left in `staged` the name of the
+/// file of `transfer`, after the checks of [`accept`].
+///
+/// The data takes the place of partial data that `curl` left. Data with a
+/// wrong SHA-256 is removed.
+fn accept_staged(
+    transfer: &Transfer,
+    staged: &Path,
+    on_progress: &mut impl FnMut(Progress),
+) -> Result<(), DownloadError> {
+    let part = prepare(transfer)?;
+    std::fs::rename(staged, &part).map_err(io(staged))?;
+    accept(transfer, &part, on_progress)
+}
+
+/// Downloads the files of several transfers from one torrent.
+///
+/// `magnet` is the magnet link of the torrent. Peers give its file list,
+/// and a file is found in it by its path and its size. The data goes to the
+/// folder `staging`, where an interrupted run continues. A file that the
+/// torrent completes is then treated as a file that `curl` completed: it
+/// gets its name only when it has the size of its transfer and its SHA-256.
+/// The torrent is only a transport, and its own piece hashes are not what a
+/// file is accepted by. `upload` says whether pieces are sent to other peers
+/// meanwhile.
+///
+/// The results are in the order of `transfers`. A file that the torrent
+/// does not hold, or did not complete before it delivered no data for
+/// [`torrent::STALL`], has an error, and the caller fetches it over HTTPS.
+/// `staging` is removed when every file was accepted.
+///
+/// When at least one file was accepted, the torrent file that the peers
+/// gave is written to `stored`, which is the path of [`torrent_file`]. A
+/// torrent that delivered no accepted file is not kept.
+///
+/// # Errors
+///
+/// Returns [`DownloadError::Torrent`] when the client cannot start or no
+/// peer gives the file list of the torrent. An error of one file is in its
+/// result.
+pub fn fetch_by_torrent(
+    magnet: &str,
+    transfers: &[&Transfer],
+    staging: &Path,
+    stored: &Path,
+    upload: bool,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Vec<Result<Outcome, DownloadError>>, DownloadError> {
+    let files: Vec<(&str, u64)> = transfers
+        .iter()
+        .map(|transfer| (transfer.path(), transfer.bytes()))
+        .collect();
+    std::fs::create_dir_all(staging).map_err(io(staging))?;
+    let (complete, torrent) = torrent::fetch(magnet, &files, staging, upload, &mut on_progress)?;
+
+    let results: Vec<Result<Outcome, DownloadError>> = transfers
+        .iter()
+        .zip(complete)
+        .map(|(transfer, complete)| {
+            let Some(complete) = complete else {
+                return Err(DownloadError::Torrent {
+                    reason: format!("it does not hold {}", transfer.path()),
+                });
+            };
+            if complete != transfer.bytes() {
+                return Err(DownloadError::TorrentStalled {
+                    seconds: torrent::STALL.as_secs(),
+                });
+            }
+            // The path was checked when the transfer was made.
+            accept_staged(transfer, &staging.join(transfer.path()), &mut on_progress)?;
+            Ok(Outcome::Downloaded)
+        })
+        .collect();
+    if results.iter().all(Result::is_ok) {
+        // What is left are the empty files that the client made for the
+        // other files of the torrent.
+        let _ = std::fs::remove_dir_all(staging);
+    }
+    if results.iter().any(Result::is_ok) {
+        torrent::keep(stored, &torrent);
+    }
+    Ok(results)
 }
 
 /// What [`check`] found for one file on disk.
@@ -1447,6 +1577,21 @@ mod tests {
     }
 
     #[test]
+    fn the_torrent_file_of_a_repo_is_beside_its_folder() {
+        let root = Path::new("/loc");
+        assert_eq!(
+            torrent_file(root, "pub/Model-v1.5").unwrap(),
+            Path::new("/loc/pub/Model-v1.5.torrent")
+        );
+        for unsafe_id in ["../pub/model", "/pub/model", "pub\\model", ""] {
+            assert!(matches!(
+                torrent_file(root, unsafe_id),
+                Err(DownloadError::UnsafePath { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn a_file_on_disk_is_checked_against_the_catalogue() {
         let (folder, transfer) = transfer_of_abc("check", Some(ABC));
         let missing = check(&transfer);
@@ -1581,5 +1726,36 @@ mod tests {
         assert!(matches!(single, Ok(Outcome::Downloaded)));
         assert!(matches!(batch.unwrap()[0], Ok(Outcome::Downloaded)));
         assert_eq!(sizes, [Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn data_of_a_torrent_is_accepted_by_the_sha256_of_the_transfer() {
+        let (folder, good) = transfer_of_abc("staged", Some(ABC));
+        let staged = folder.join("staging").join("abc.bin");
+        let part = part_of(good.target());
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+
+        // Partial data of `curl` is replaced by the data of the torrent.
+        std::fs::write(&part, b"a").unwrap();
+        std::fs::write(&staged, b"abc").unwrap();
+        let accepted = accept_staged(&good, &staged, &mut |_| {});
+        let named = (good.is_present(), staged.exists(), part.exists());
+        std::fs::remove_file(good.target()).unwrap();
+
+        // A torrent with other data: the piece hashes of a torrent are not
+        // what a file is accepted by.
+        let bad = Transfer {
+            sha256: Some("00".repeat(32)),
+            ..good.clone()
+        };
+        std::fs::write(&staged, b"abc").unwrap();
+        let refused = accept_staged(&bad, &staged, &mut |_| {});
+        let left = (bad.target().exists(), staged.exists(), part.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        accepted.unwrap();
+        assert_eq!(named, (true, false, false));
+        assert!(matches!(refused, Err(DownloadError::HashMismatch { .. })));
+        assert_eq!(left, (false, false, false));
     }
 }

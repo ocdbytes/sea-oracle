@@ -6,7 +6,9 @@
 
 pub mod analyse;
 pub mod download;
+pub mod live;
 mod progress;
+pub mod seed;
 pub mod update;
 pub mod verify;
 
@@ -26,11 +28,13 @@ pub enum Command {
     #[command(alias = "analyze")]
     Analyse(analyse::Args),
 
-    /// Download model builds from Hugging Face
+    /// Download model builds, by BitTorrent or from Hugging Face
     ///
     /// Run `sea-oracle analyse` first: it saves the builds that this machine
     /// runs. Without --essential, --supported or --all, a screen opens where
-    /// you pick the builds and the download location.
+    /// you pick the builds and the download location. A large file comes by
+    /// BitTorrent first when a torrent mirror holds it, and from Hugging
+    /// Face otherwise. On a terminal, a screen shows the progress.
     Download(download::Args),
 
     /// Check downloaded files against the sizes and SHA-256 of their record
@@ -46,6 +50,14 @@ pub enum Command {
     /// repo holds now, and lists what changed. After you confirm, it fetches
     /// each changed file, checks it and puts it in place of the old one.
     Update(update::Args),
+
+    /// Upload downloaded builds to other peers by BitTorrent
+    ///
+    /// Seeds the files of the download location that a torrent holds, until
+    /// you stop it. It reads the files where they are and writes nothing to
+    /// them. A repo is seeded only when its licence is Apache-2.0 or MIT
+    /// and it is not gated.
+    Seed(seed::Args),
 }
 
 pub fn run(command: &Command, paint: Painter) -> Result<()> {
@@ -54,6 +66,7 @@ pub fn run(command: &Command, paint: Painter) -> Result<()> {
         Command::Download(args) => download::run(args, paint),
         Command::Verify(args) => verify::run(args, paint),
         Command::Update(args) => update::run(args, paint),
+        Command::Seed(args) => seed::run(args, paint),
     }
 }
 

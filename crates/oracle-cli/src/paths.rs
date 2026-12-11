@@ -5,10 +5,11 @@
 
 use std::path::{Path, PathBuf};
 
+use oracle_core::hardware::{self, Mount};
+
 fn user_home(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    ["HOME", "USERPROFILE"]
-        .into_iter()
-        .find_map(|name| env(name).filter(|value| !value.is_empty()))
+    env("HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
@@ -37,19 +38,98 @@ pub fn models(home: &Path) -> PathBuf {
     home.join("models")
 }
 
-/// Returns the download location: `dir` as the user typed it, or the
-/// default location in the sea-oracle home.
+/// The options that name the download location.
+#[derive(Debug, Default, PartialEq, clap::Args)]
+pub struct Location {
+    /// Location of the downloads [default: ~/.sea-oracle/models]
+    #[arg(long, value_name = "PATH")]
+    pub dir: Option<String>,
+
+    /// Use the folder sea-oracle/models on an attached disk
+    ///
+    /// NAME is the name of the disk. Without NAME, the only attached disk
+    /// is used, and the attached disks are listed when there are several.
+    #[arg(
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with = "dir"
+    )]
+    pub disk: Option<String>,
+}
+
+impl Location {
+    /// Returns the download location: the folder of `--dir`, the folder
+    /// `sea-oracle/models` on the disk of `--disk`, or the default location
+    /// in the sea-oracle home.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the disk is not found, when several disks are
+    /// attached and none is named, or when no option is given and no home
+    /// folder is known.
+    pub fn path(&self) -> Result<PathBuf, String> {
+        match (&self.dir, &self.disk) {
+            (Some(dir), _) => Ok(expand(dir, env)),
+            (None, Some(name)) => {
+                let disks = hardware::disks();
+                let names: Vec<String> = disks.iter().map(Mount::name).collect();
+                match pick(&names, name) {
+                    Ok(index) => Ok(disks[index].point().join("sea-oracle").join("models")),
+                    Err(problem) => Err(format!("{problem}{}", listing(&disks))),
+                }
+            }
+            (None, None) => oracle_home(env).map(|home| models(&home)).ok_or_else(|| {
+                "no home folder is known; pass --dir or set SEA_ORACLE_HOME".to_owned()
+            }),
+        }
+    }
+}
+
+/// Returns the index in `disks`, the names of the attached disks, of the
+/// disk with the name `name`, or of the only disk when `name` is empty. The
+/// case of ASCII letters in the name is ignored.
 ///
 /// # Errors
 ///
-/// Returns an error when `dir` is not given and no home folder is known.
-pub fn location(dir: Option<&str>) -> Result<PathBuf, &'static str> {
-    match dir {
-        Some(dir) => Ok(expand(dir, env)),
-        None => oracle_home(env)
-            .map(|home| models(&home))
-            .ok_or("no home folder is known; pass --dir or set SEA_ORACLE_HOME"),
+/// Returns one line that says why no disk was chosen.
+fn pick(disks: &[String], name: &str) -> Result<usize, String> {
+    match disks {
+        [] => Err("no attached disk was found; name a folder with --dir".to_owned()),
+        [_] if name.is_empty() => Ok(0),
+        _ if name.is_empty() => Err(format!(
+            "{} disks are attached; name one with --disk NAME",
+            disks.len()
+        )),
+        _ => disks
+            .iter()
+            .position(|disk| disk.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("no attached disk has the name `{name}`")),
     }
+}
+
+/// Formats `disks` as one line each, with the name, the file system, the
+/// free space and the mount point.
+fn listing(disks: &[Mount]) -> String {
+    let width = disks
+        .iter()
+        .map(|disk| disk.name().len())
+        .max()
+        .unwrap_or(0);
+    disks
+        .iter()
+        .map(|disk| {
+            let free = hardware::free_disk(disk.point())
+                .map_or_else(String::new, |free| format!("{free:.1} GiB free"));
+            format!(
+                "\n  {:<width$}  {:<6}  {free:>16}  {}",
+                disk.name(),
+                disk.kind(),
+                disk.point().display()
+            )
+        })
+        .collect()
 }
 
 /// Turns a path typed by the user into a path, expanding a leading `~`.
@@ -95,6 +175,38 @@ mod tests {
         assert_eq!(saved_list(Path::new("/h")), Path::new("/h/supported.csv"));
         assert_eq!(likes(Path::new("/h")), Path::new("/h/likes.csv"));
         assert_eq!(models(Path::new("/h")), Path::new("/h/models"));
+    }
+
+    #[test]
+    fn the_location_options_name_a_folder_or_a_disk() {
+        use crate::commands::parse;
+
+        let named: Location = parse("--disk T7").unwrap();
+        assert_eq!(named.disk.as_deref(), Some("T7"));
+        // Without a name the value is empty, also before another option.
+        let unnamed: Location = parse("--disk").unwrap();
+        assert_eq!(unnamed.disk.as_deref(), Some(""));
+        assert_eq!(parse::<Location>("").unwrap(), Location::default());
+        assert!(parse::<Location>("--disk T7 --dir /mnt/models").is_err());
+
+        let folder: Location = parse("--dir /mnt/models").unwrap();
+        assert_eq!(folder.path(), Ok(PathBuf::from("/mnt/models")));
+    }
+
+    #[test]
+    fn a_disk_is_picked_by_its_name_or_when_it_is_the_only_one() {
+        let disks = ["T7".to_owned(), "Backup".to_owned()];
+        assert_eq!(pick(&disks, "backup"), Ok(1));
+        assert_eq!(pick(&disks[..1], ""), Ok(0));
+        assert_eq!(
+            pick(&disks, ""),
+            Err("2 disks are attached; name one with --disk NAME".to_owned())
+        );
+        assert_eq!(
+            pick(&disks, "T9"),
+            Err("no attached disk has the name `T9`".to_owned())
+        );
+        assert!(pick(&[], "T7").unwrap_err().starts_with("no attached disk"));
     }
 
     #[test]

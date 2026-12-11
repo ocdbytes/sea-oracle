@@ -6,9 +6,6 @@
 //! - The output stream is a terminal, so piped and redirected output is plain.
 //! - The `NO_COLOR` environment variable is unset or empty (<https://no-color.org>).
 //! - `TERM` is not `dumb`.
-//! - On Windows, the program runs in Windows Terminal or a shell that sets
-//!   `TERM`. The classic console needs a mode switch that this program does
-//!   not make.
 
 use std::fmt::Display;
 use std::io::IsTerminal;
@@ -39,10 +36,20 @@ impl Style {
     pub const SELECTED: Self = Self("1;7");
 }
 
+/// The light end of the blue gradient of the logo, as red, green and blue.
+const LIGHT_BLUE: [u8; 3] = [130, 200, 255];
+/// The deep end of the gradient.
+const DEEP_BLUE: [u8; 3] = [40, 100, 235];
+/// The gradient in the 256 colours that every colour terminal has, from the
+/// light end to the deep end.
+const BLUES: [u8; 6] = [117, 111, 75, 69, 33, 27];
+
 /// Applies styles to text, or leaves the text plain when styling is off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Painter {
     enabled: bool,
+    /// True when the terminal says that it shows 24-bit colours.
+    truecolor: bool,
 }
 
 impl Painter {
@@ -66,13 +73,13 @@ impl Painter {
             ColorChoice::Always => true,
             ColorChoice::Never => false,
             ColorChoice::Auto => {
-                terminal
-                    && !set("NO_COLOR")
-                    && env("TERM").as_deref() != Some("dumb")
-                    && (!cfg!(windows) || set("WT_SESSION") || set("TERM"))
+                terminal && !set("NO_COLOR") && env("TERM").as_deref() != Some("dumb")
             }
         };
-        Self { enabled }
+        // Terminals with 24-bit colours set this variable. There is no
+        // other common way to ask.
+        let truecolor = matches!(env("COLORTERM").as_deref(), Some("truecolor" | "24bit"));
+        Self { enabled, truecolor }
     }
 
     pub fn paint(self, style: Style, text: impl Display) -> String {
@@ -80,6 +87,28 @@ impl Painter {
             format!("\x1b[{}m{text}\x1b[0m", style.0)
         } else {
             text.to_string()
+        }
+    }
+
+    /// Paints `text` in one colour of the blue gradient of the logo.
+    ///
+    /// `position` runs from 0.0, the light end, to 1.0, the deep end. A
+    /// terminal with 24-bit colours gets the exact colour, and every other
+    /// one the nearest of six blues of the 256-colour palette.
+    pub fn blue(self, position: f32, text: impl Display) -> String {
+        if !self.enabled {
+            return text.to_string();
+        }
+        let position = position.clamp(0.0, 1.0);
+        if self.truecolor {
+            let [red, green, blue] = [0, 1, 2].map(|part| {
+                let (light, deep) = (f32::from(LIGHT_BLUE[part]), f32::from(DEEP_BLUE[part]));
+                (light + (deep - light) * position).round() as u8
+            });
+            format!("\x1b[38;2;{red};{green};{blue}m{text}\x1b[0m")
+        } else {
+            let step = (position * (BLUES.len() - 1) as f32).round() as usize;
+            format!("\x1b[38;5;{}m{text}\x1b[0m", BLUES[step])
         }
     }
 }
@@ -116,9 +145,34 @@ mod tests {
 
     #[test]
     fn paint_wraps_the_text_only_when_enabled() {
-        let on = Painter { enabled: true };
-        let off = Painter { enabled: false };
+        let on = Painter {
+            enabled: true,
+            truecolor: false,
+        };
+        let off = Painter {
+            enabled: false,
+            truecolor: true,
+        };
         assert_eq!(on.paint(Style::GREEN, "ok"), "\x1b[1;32mok\x1b[0m");
         assert_eq!(off.paint(Style::GREEN, "ok"), "ok");
+    }
+
+    #[test]
+    fn the_blue_gradient_runs_from_light_to_deep() {
+        let full = env(&[("TERM", "xterm"), ("COLORTERM", "truecolor")]);
+        let full = Painter::resolve(ColorChoice::Always, true, full);
+        assert_eq!(full.blue(0.0, "x"), "\x1b[38;2;130;200;255mx\x1b[0m");
+        assert_eq!(full.blue(0.5, "x"), "\x1b[38;2;85;150;245mx\x1b[0m");
+        assert_eq!(full.blue(1.0, "x"), "\x1b[38;2;40;100;235mx\x1b[0m");
+        // A position outside the gradient is its nearest end.
+        assert_eq!(full.blue(7.0, "x"), full.blue(1.0, "x"));
+        // Without 24-bit colours, six blues of the 256-colour palette.
+        let basic = Painter::resolve(ColorChoice::Always, true, env(&[("TERM", "xterm")]));
+        assert_eq!(basic.blue(0.0, "x"), "\x1b[38;5;117mx\x1b[0m");
+        assert_eq!(basic.blue(0.5, "x"), "\x1b[38;5;69mx\x1b[0m");
+        assert_eq!(basic.blue(1.0, "x"), "\x1b[38;5;27mx\x1b[0m");
+        // With colours off, the text is plain.
+        let off = Painter::resolve(ColorChoice::Never, true, env(&[("COLORTERM", "truecolor")]));
+        assert_eq!(off.blue(0.5, "x"), "x");
     }
 }

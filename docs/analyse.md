@@ -48,7 +48,7 @@ other programs.
 
 | Option | Effect |
 |---|---|
-| `--ram GIB`, `--vram GIB`, `--disk GIB` | Replace a detected value. Use them to describe another machine. |
+| `--ram GIB`, `--vram GIB`, `--free-disk GIB` | Replace a detected value. Use them to describe another machine. |
 | `--shared` | CPU and GPU share one memory pool. This is the default on Apple Silicon. |
 | `--reserve GIB` | System memory left to the operating system. Default: 8 on shared memory, 6 otherwise. |
 | `--gpu-reserve GIB` | GPU memory left to the driver and the desktop. Default: 1.5 for a card of up to 16 GiB, 1 for a larger card. Not used on shared memory. |
@@ -57,9 +57,14 @@ other programs.
 
 ## Detection
 
-The command detects the system memory on macOS, Linux and Windows. It detects
+The command detects the system memory on macOS and Linux. It detects
 GPU memory for NVIDIA cards through `nvidia-smi`, and for AMD cards on Linux.
 For another GPU, pass `--vram`.
+
+The `Disk` line is the free space of the disk that holds the folder you run
+the command in. A build that is larger gets the note `not enough free disk`,
+and is still saved to the list. [`download`](download.md) measures the
+location that it downloads to, which can be another disk.
 
 ## The saved list
 
