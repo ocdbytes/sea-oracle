@@ -39,9 +39,8 @@ Install the command on macOS or Linux:
 curl -fsSL https://github.com/ocdbytes/sea-oracle/releases/latest/download/install.sh | sh
 ```
 
-No release is published yet, so this command does not work yet. Until then,
-run `./install.sh` in a clone of this repository. It builds from source and
-needs a Rust toolchain.
+The command downloads the program of the latest release for your platform. It
+needs no Rust toolchain and no clone of this repository.
 
 ```sh
 sea-oracle analyse    # list the builds that this machine runs

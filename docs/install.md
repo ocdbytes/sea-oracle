@@ -20,8 +20,6 @@ The command runs the install script of the latest release. The script
 downloads the program for your platform and compares it with the SHA-256 that
 the release states. It needs no Rust toolchain and no clone of the repository.
 
-No release is published yet, so the command does not work yet.
-
 | Platform | Release file |
 |---|---|
 | macOS on Apple Silicon | `sea-oracle-aarch64-apple-darwin.tar.gz` |
