@@ -1,0 +1,91 @@
+# Development
+
+## Project layout
+
+```text
+crates/oracle-core   The logic: catalogue, hardware, fit rules, saved list, downloads,
+                     record of downloads, updates, current likes
+crates/oracle-cli    The `sea-oracle` binary, with one file or folder per command
+data/                The catalogue: five CSV files
+tools/               builds.py and gguf.py regenerate data/builds.csv and data/files.csv;
+                     package.sh packs the program for a release
+install.sh           Installs the `sea-oracle` command
+.github/workflows/   The test workflow and the release workflow
+models.md            The model list, the method and the rules, with sources
+docs/                The user guide, with one page per command
+```
+
+## Checks
+
+Run these before you finish a change:
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Set `SEA_ORACLE_HOME` to a temporary folder when you try a command, and pass
+`--dir` with a temporary folder to `download`, `verify` and `update`, so that
+a test does not write to your `~/.sea-oracle`.
+
+## Where a change goes
+
+- A rule goes into `crates/oracle-core`, and its output into
+  `crates/oracle-cli`.
+- The rules of `analyse` are specified in
+  [section 12 of `models.md`](../models.md#12-running-a-model-that-is-larger-than-memory),
+  and the rules of `download`, `verify` and `update` in
+  [section 13](../models.md#13-downloading). Change the section together with
+  the code.
+- When you change the options or the output of a command, change its page in
+  this folder too.
+- [`CONTRIBUTING.md`](../CONTRIBUTING.md) explains how to add a model or an
+  engine. [`AGENTS.md`](../AGENTS.md) gives the same instructions to coding
+  agents.
+
+## Workflows
+
+Two workflows run on GitHub.
+
+**Test** (`.github/workflows/test.yml`) runs on every push to `main` or
+`master` and on every pull request, on Linux and on macOS. It runs the three
+checks above with the stable Rust toolchain of the runner. It then installs
+the program with `./install.sh --source` and runs `sea-oracle analyse` once.
+
+**Release** (`.github/workflows/release.yml`) runs when a version tag is
+pushed. The tag must be the version in `Cargo.toml` with a `v` before it:
+
+```sh
+git tag v0.0.1
+git push origin v0.0.1
+```
+
+The workflow runs the test workflow, builds the program for the four platforms
+of [Install](install.md), and publishes a release with one archive per
+platform, the SHA-256 file of each archive, and `install.sh`.
+
+| Target | Runner |
+| --- | --- |
+| `aarch64-apple-darwin` | `macos-latest` |
+| `x86_64-apple-darwin` | `macos-latest`, which builds for the other processor |
+| `x86_64-unknown-linux-musl` | `ubuntu-latest` |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` |
+
+`tools/package.sh` builds one archive. `install.sh` downloads the files by
+their names, so the two scripts must name them alike:
+
+```sh
+rustup target add aarch64-apple-darwin
+tools/package.sh aarch64-apple-darwin     # writes two files to dist/
+```
+
+| File | Content |
+| --- | --- |
+| `sea-oracle-TARGET.tar.gz` | An archive with the program `sea-oracle` at its top level |
+| `sea-oracle-TARGET.tar.gz.sha256` | The output of `shasum -a 256` for the archive |
+
+The Linux targets are the static ones, so that the program does not depend on
+the C library of the system.
+
+[Back to the documentation index](README.md)

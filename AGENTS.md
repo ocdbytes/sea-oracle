@@ -1,0 +1,105 @@
+# Instructions for agents
+
+## Adding a model to `data/models.csv`
+
+Before you add or change a row in `data/models.csv`, read
+[section 11 of `models.md`](models.md#11-method-how-each-model-is-classified-and-how-to-add-one).
+It is the specification for every column. Follow the steps in section 11.10.
+
+Rules that are easy to get wrong:
+
+- **Compute, do not guess.** Fill each column with the rule in section 11.3.
+  Fetch the data with the requests in section 11.2.
+- **`verified` needs evidence.** Mark a publisher `verified` only under section
+  11.5, and write the evidence in `verified_basis`. Do not use the Hub's
+  "verified" badge.
+- **Card numbers are claims.** A refusal rate or benchmark score from a model
+  card is the author's claim. Label it as such. Do not describe it as verified.
+- **Leave the selections alone.** For a new row, leave `essential` empty and set
+  `group_4tb` to `not in 4 TB set`. Change them only if you review the whole
+  selection under sections 11.7 and 11.8.
+- **Set `data_date`.** Use the day you fetched the row's data. The age-based
+  notes in section 11.6 depend on it.
+- **Add the builds.** Every model needs its `family` and `arch` in
+  `data/models.csv` and its rows in `data/builds.csv`. Run
+  `python3 tools/builds.py REPO` to write the rows and the files of each
+  build. Do not edit `data/builds.csv` or `data/files.csv` by hand. Section
+  11.11 gives the rules. The program does not build its catalogue without
+  them.
+- **Engine support needs a source.** Add a row to `data/support.csv` only for what
+  an engine's documentation states, and name the document. Section 11.12 gives
+  the rules.
+- **Keep the files in step.** Add the model to the matching table in
+  `models.md` and update the counts named in step 7 of section 11.10.
+- **Run the checks.** Steps 8 and 9 of section 11.10 list them, and they
+  include `cargo test --workspace`. Report any check you did not run.
+
+## Changing the code
+
+The code is a Cargo workspace with two crates.
+
+`crates/oracle-core` holds the logic and does no printing:
+
+| File | Content |
+|---|---|
+| `catalogue.rs` | Loads the five CSV files |
+| `hardware.rs` | Describes and detects a machine |
+| `fit.rs` | Decides which builds the machine can run |
+| `store.rs` | Saves that result, with the device |
+| `download.rs` | Chooses builds, fetches their files and checks them |
+| `installed.rs` | The record of the downloaded files of a location |
+| `update.rs` | Compares that record with the files on Hugging Face now |
+| `popularity.rs` | Reads the current likes from Hugging Face for the selection screen |
+
+`crates/oracle-cli` builds the `sea-oracle` binary. Each command has its own
+file or folder in `src/commands/`, with an `Args` struct that `clap` parses
+and a `run` function. To add a command, add it there, and add one variant to
+`Command` and one arm to the match in `src/commands/mod.rs`. The selection
+screen of `download` is in `src/commands/download/screen.rs`.
+
+Rules:
+
+- **A rule goes into `oracle-core`, and its output into `oracle-cli`.**
+- **The rules are specified in `models.md`:** the memory rules in section 12,
+  and the rules of `download`, `verify` and `update` in section 13. When you
+  change a rule in the core crate, change that section too.
+- **The user guide is in `docs`,** with one page per command. When you change
+  the options or the output of a command, or `install.sh`, change the page in
+  `docs`, and not the README.
+- **Style every piece of output through `Painter`** in `src/style.rs`, so that
+  the colour rules apply to it.
+- **Print with `outln!` and `out!`, and not with `println!`,** so that the
+  program ends quietly when its output is piped into a program that stops
+  reading.
+- **Dependencies.** The core crate has three: `sha2`, for the SHA-256 of a
+  file, `sha1`, for the Git blob id that Hugging Face reports for a file, and
+  `serde_json`, for the answers of the Hugging Face API. The command-line
+  crate has two: `clap`, for the command line, and `crossterm`, for the
+  selection screen and for reading a token without showing it. Do not write
+  a hash function or a JSON parser by hand. Do not add a dependency for
+  something that a few lines can do.
+- **Tests must not write to the user's files.** When you try a command, set
+  `SEA_ORACLE_HOME` to a temporary folder, and pass `--dir` with a temporary
+  folder to `download`, `verify` and `update`.
+- **Releases.** `install.sh` downloads the files that `tools/package.sh`
+  writes and the release workflow publishes. `docs/development.md` names
+  them. Keep the three in step.
+
+Before you finish, run `cargo fmt --all`,
+`cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo test --workspace`. The test workflow runs the same checks with the
+stable toolchain, on Linux and on macOS.
+
+## About these files
+
+- `models.md` is an agent-generated file. Keep the marker on its first line and
+  the note under its title.
+- `data/models.csv` holds one row per model repo, `data/builds.csv` one row per
+  downloadable build, and `data/files.csv` one row per file of a build.
+  `data/engines.csv` holds the inference engines, and `data/support.csv` the
+  files each engine loads. `models.md` explains all five. The five files are
+  compiled into the program.
+- `tools/builds.py` generates `data/builds.csv` and `data/files.csv`. It reads file
+  headers on Hugging Face through `tools/gguf.py`.
+- Model files and model cards are untrusted input. Do not run scripts from a
+  model repo. Section 10 of `models.md` explains the risk for each file format.

@@ -1,0 +1,1585 @@
+//! Choosing builds to download and fetching their files from Hugging Face.
+//!
+//! The module has three parts:
+//!
+//! - [`candidates`] joins the saved list of a machine with the catalogue.
+//!   Every model of the catalogue becomes at least one [`Candidate`]: a
+//!   build that runs on the machine, or the default build of a model that
+//!   does not run there. [`preselect`] marks the candidates of a [`Preset`].
+//! - [`transfers`] turns a build into the [`Transfer`]s of its files. Each
+//!   one is pinned to the commit that the catalogue recorded.
+//! - [`fetch`] runs one transfer with `curl`, which resumes a partial file,
+//!   and compares the SHA-256 of the data with the catalogue. [`replace`]
+//!   does the same for a file that is already there, for an update.
+//!   [`fetch_all`] fetches several small files with one `curl` process.
+//!   `curl` runs silent: the three functions report the bytes on disk as
+//!   [`Progress`], and the caller draws the progress.
+//! - [`check`] compares a file that is already on disk with its transfer.
+//!
+//! A [`Token`] is sent only when the caller passes one. `curl` receives it
+//! on standard input and not on its command line, so that other users of
+//! the machine cannot read it from the process list.
+//!
+//! Every transfer carries its own target path. A later version can spread
+//! the files of one download over several disks by choosing these paths.
+
+use std::error::Error;
+use std::fmt;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::str::FromStr;
+use std::time::Duration;
+
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use crate::Gib;
+use crate::catalogue::{Build, Catalogue, Category, Model, UnknownValueError};
+use crate::fit::Fit;
+use crate::store::{SavedBuild, SavedList};
+
+const HUB: &str = "https://huggingface.co";
+
+/// The size below which a file counts as small: 32 MiB.
+///
+/// The start of a transfer takes longer than the data of such a file, so a
+/// caller fetches the small files of a build with [`fetch_all`]. Measured
+/// on 2026-12-11 with 24 files of 313 KiB together: 0.67 s per file with one
+/// `curl` process per file, and 0.05 s per file with one process that
+/// fetches eight files at a time.
+pub const SMALL_FILE: u64 = 32 * 1024 * 1024;
+
+/// The number of files that [`fetch_all`] fetches at the same time.
+const TOGETHER: usize = 8;
+
+/// The time between two reports of [`Progress::Received`].
+const POLL: Duration = Duration::from_millis(250);
+
+/// What the user wants the models for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UseCase {
+    /// Every model.
+    #[default]
+    All,
+    /// Models edited or tuned for security work.
+    Security,
+    /// General models: uncensored builds and the unmodified lab models.
+    Coding,
+}
+
+impl UseCase {
+    /// Every use case, in the order a user cycles through them.
+    pub const ALL: [Self; 3] = [Self::All, Self::Security, Self::Coding];
+
+    /// Returns the name of the use case.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Security => "security",
+            Self::Coding => "coding",
+        }
+    }
+
+    /// Returns true when models of `category` serve this use case.
+    #[must_use]
+    pub fn includes(self, category: Category) -> bool {
+        match self {
+            Self::All => true,
+            Self::Security => category == Category::SecurityTuned,
+            Self::Coding => category != Category::SecurityTuned,
+        }
+    }
+}
+
+impl FromStr for UseCase {
+    type Err = UnknownValueError;
+
+    /// Parses `all`, `security` or `coding`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any other text.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|usecase| usecase.name() == text)
+            .ok_or_else(|| UnknownValueError::new(text))
+    }
+}
+
+/// A named set of candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Preset {
+    /// The essential models that run on the machine.
+    Essential,
+    /// Every model that runs on the machine.
+    Supported,
+    /// Every model of the catalogue.
+    All,
+}
+
+/// One build that can be downloaded.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate<'a> {
+    model: &'a Model,
+    build: &'a Build,
+    /// The entry of the saved list, when the build runs on the device.
+    saved: Option<&'a SavedBuild>,
+    /// True for the first candidate of its model. A model has several
+    /// candidates when several of its builds run. The first one has the best
+    /// fit, and a preset selects only that one.
+    first: bool,
+}
+
+impl<'a> Candidate<'a> {
+    /// Returns the model.
+    pub fn model(&self) -> &'a Model {
+        self.model
+    }
+
+    /// Returns the build.
+    pub fn build(&self) -> &'a Build {
+        self.build
+    }
+
+    /// Returns how the build fits on the device, or `None` when the model
+    /// does not run there.
+    pub fn fit(&self) -> Option<Fit> {
+        self.saved.map(SavedBuild::fit)
+    }
+
+    /// Returns the memory the build occupies on the device, when it fits in
+    /// memory.
+    pub fn memory(&self) -> Option<Gib> {
+        self.saved.and_then(SavedBuild::memory)
+    }
+
+    /// Returns the names of the engines that run the build on the device.
+    pub fn engines(&self) -> &'a [String] {
+        self.saved.map_or(&[], SavedBuild::engines)
+    }
+
+    /// Returns true when the build runs on the device.
+    pub fn is_supported(&self) -> bool {
+        self.saved.is_some()
+    }
+
+    /// Returns the size of all files of the build in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.build.bytes()
+    }
+}
+
+/// Returns the builds that can be downloaded, for the machine of `saved`.
+///
+/// The builds of the saved list come first, in the order of the list. A
+/// saved build that the catalogue no longer holds is left out. Every model
+/// without a saved build follows, with its default build.
+#[must_use]
+pub fn candidates<'a>(catalogue: &'a Catalogue, saved: &'a SavedList) -> Vec<Candidate<'a>> {
+    let mut found: Vec<Candidate<'a>> = Vec::new();
+    for entry in saved.builds() {
+        let Some(model) = catalogue.model(entry.model()) else {
+            continue;
+        };
+        let Some(build) = model.build(entry.build_file()) else {
+            continue;
+        };
+        let first = !found.iter().any(|c| c.model.id() == model.id());
+        found.push(Candidate {
+            model,
+            build,
+            saved: Some(entry),
+            first,
+        });
+    }
+    for model in catalogue.models() {
+        if !found.iter().any(|c| c.model.id() == model.id()) {
+            found.push(Candidate {
+                model,
+                build: model.default_build(),
+                saved: None,
+                first: true,
+            });
+        }
+    }
+    found
+}
+
+/// Returns, for each candidate, whether `preset` selects it.
+///
+/// A preset selects one build per model, the first candidate, and only
+/// models of `usecase`.
+#[must_use]
+pub fn preselect(candidates: &[Candidate<'_>], preset: Preset, usecase: UseCase) -> Vec<bool> {
+    candidates
+        .iter()
+        .map(|c| {
+            c.first
+                && usecase.includes(c.model.category())
+                && match preset {
+                    Preset::Essential => c.is_supported() && c.model.is_essential(),
+                    Preset::Supported => c.is_supported(),
+                    Preset::All => true,
+                }
+        })
+        .collect()
+}
+
+/// The error returned when a download cannot be planned or run.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DownloadError {
+    /// A file path of the catalogue would leave the download folder.
+    UnsafePath {
+        /// The path as written in the catalogue.
+        path: String,
+    },
+    /// A file or folder operation failed.
+    Io {
+        /// The file or folder.
+        path: PathBuf,
+        /// The reason.
+        source: std::io::Error,
+    },
+    /// `curl` could not be started.
+    CurlMissing(std::io::Error),
+    /// The server answered with an error status.
+    Http {
+        /// The address that was requested.
+        url: String,
+        /// The HTTP status code.
+        status: u16,
+    },
+    /// `curl` failed without an HTTP error status.
+    Curl {
+        /// The address that was requested.
+        url: String,
+        /// The exit code of `curl`, when it exited by itself.
+        code: Option<i32>,
+    },
+    /// The downloaded file does not have the size that the catalogue records.
+    SizeMismatch {
+        /// The downloaded file.
+        path: PathBuf,
+        /// The size in the catalogue, in bytes.
+        expected: u64,
+        /// The size on disk, in bytes.
+        found: u64,
+    },
+    /// The downloaded data does not have the SHA-256 that the catalogue
+    /// records. The data was removed.
+    HashMismatch {
+        /// The file that was being downloaded.
+        path: PathBuf,
+        /// The SHA-256 in the catalogue.
+        expected: String,
+        /// The SHA-256 of the downloaded data.
+        found: String,
+    },
+    /// The downloaded data does not have the Git blob id that Hugging Face
+    /// reports for the file. The data was removed.
+    BlobMismatch {
+        /// The file that was being downloaded.
+        path: PathBuf,
+        /// The Git blob id that Hugging Face reports.
+        expected: String,
+        /// The Git blob id of the downloaded data.
+        found: String,
+    },
+}
+
+impl fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsafePath { path } => {
+                write!(f, "the file path `{path}` would leave the download folder")
+            }
+            Self::Io { path, .. } => write!(f, "cannot use {}", path.display()),
+            Self::CurlMissing(_) => f.write_str("cannot start `curl`; is it installed?"),
+            // Measured on a gated repo: 401 without a token, and 403 with a
+            // token that Hugging Face accepts for an account without access.
+            // The address of a file starts with the page of its repo, which
+            // is where a user requests access.
+            Self::Http { url, status } => {
+                let page = url.split("/resolve/").next().unwrap_or(url);
+                match status {
+                    401 => write!(
+                        f,
+                        "Hugging Face asks for a login (HTTP 401); the repo is gated: \
+                         request access at {page} and pass a token"
+                    ),
+                    403 => write!(
+                        f,
+                        "the account of this token has no access to the repo (HTTP 403); \
+                         request access at {page}"
+                    ),
+                    _ => write!(f, "HTTP {status} for {url}"),
+                }
+            }
+            Self::Curl { url, code } => match code {
+                Some(code) => write!(f, "curl failed with exit code {code} for {url}"),
+                None => write!(f, "curl was interrupted for {url}"),
+            },
+            Self::SizeMismatch {
+                path,
+                expected,
+                found,
+            } => write!(
+                f,
+                "{} has {found} bytes, expected {expected}",
+                path.display()
+            ),
+            Self::HashMismatch {
+                path,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the data downloaded for {} has the SHA-256 {found}, expected {expected}; \
+                 it was removed",
+                path.display()
+            ),
+            Self::BlobMismatch {
+                path,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the data downloaded for {} has the Git blob id {found}, expected {expected}; \
+                 it was removed",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl Error for DownloadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } | Self::CurlMissing(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// One file to fetch: where it comes from and where it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    url: String,
+    revision: String,
+    path: String,
+    target: PathBuf,
+    bytes: u64,
+    sha256: Option<String>,
+    git_blob: Option<String>,
+}
+
+impl Transfer {
+    /// Returns the transfer of the file `path` of the repo `model`, at the
+    /// commit `revision`, into the folder `root`.
+    ///
+    /// The file goes to `root/publisher/name/path`. `bytes` is its size and
+    /// `sha256` the SHA-256 that it must have, when one is known.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DownloadError::UnsafePath`] when the repo id or the path
+    /// could leave `root`.
+    pub fn new(
+        model: &str,
+        revision: &str,
+        path: &str,
+        bytes: u64,
+        sha256: Option<&str>,
+        root: &Path,
+    ) -> Result<Self, DownloadError> {
+        let safe = |text: &str| {
+            safe_relative(text).ok_or_else(|| DownloadError::UnsafePath {
+                path: text.to_owned(),
+            })
+        };
+        let target = root.join(safe(model)?).join(safe(path)?);
+        let encoded: Vec<String> = path.split('/').map(encode_segment).collect();
+        Ok(Self {
+            url: format!(
+                "{}/resolve/{}/{}",
+                page(model),
+                encode_segment(revision),
+                encoded.join("/")
+            ),
+            revision: revision.to_owned(),
+            path: path.to_owned(),
+            target,
+            bytes,
+            sha256: sha256.map(str::to_owned),
+            git_blob: None,
+        })
+    }
+
+    /// Sets the Git blob id that the fetched data must have.
+    ///
+    /// Hugging Face reports this id for every file, and a SHA-256 only for
+    /// the files that it stores with Git LFS.
+    #[must_use]
+    pub fn with_git_blob(mut self, id: &str) -> Self {
+        self.git_blob = Some(id.to_owned());
+        self
+    }
+
+    /// Returns the address of the file, pinned to a commit.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Returns the commit of the repo that the file is fetched at.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Returns the path of the file inside its repo.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Returns the path the file is written to.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// Returns the size of the file in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Returns the SHA-256 that the Hub publishes for the file, if any.
+    pub fn sha256(&self) -> Option<&str> {
+        self.sha256.as_deref()
+    }
+
+    /// Returns true when the target exists and has the recorded size.
+    pub fn is_present(&self) -> bool {
+        std::fs::metadata(&self.target).is_ok_and(|meta| meta.len() == self.bytes)
+    }
+}
+
+fn encode_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Returns `path` as a relative path, or `None` when it could leave the
+/// folder it is joined to.
+///
+/// The paths come from the file lists of other people's repos, so a path
+/// with `..`, a root or a drive prefix is refused.
+fn safe_relative(path: &str) -> Option<PathBuf> {
+    let relative = Path::new(path);
+    let plain = relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    (plain && !path.is_empty() && !path.contains('\\')).then(|| relative.to_owned())
+}
+
+/// Returns the address of the page of the repo `id` on Hugging Face.
+///
+/// On the page of a gated repo, a user who is logged in requests access to
+/// its files.
+#[must_use]
+pub fn page(id: &str) -> String {
+    let repo: Vec<String> = id.split('/').map(encode_segment).collect();
+    format!("{HUB}/{}", repo.join("/"))
+}
+
+/// Returns the address of the repo `id` in the API of Hugging Face.
+pub(crate) fn api(id: &str) -> String {
+    page(id).replacen(HUB, &format!("{HUB}/api/models"), 1)
+}
+
+/// Returns the transfers of the files of one build of `model` into the
+/// folder `root`.
+///
+/// A file goes to `root/publisher/name/path`, where `path` is its path in
+/// the repo.
+///
+/// # Errors
+///
+/// Returns [`DownloadError::UnsafePath`] when the repo id or a file path
+/// could leave `root`.
+pub fn transfers(
+    model: &Model,
+    build: &Build,
+    root: &Path,
+) -> Result<Vec<Transfer>, DownloadError> {
+    build
+        .files()
+        .iter()
+        .map(|file| {
+            Transfer::new(
+                model.id(),
+                model.revision(),
+                file.path(),
+                file.bytes(),
+                file.sha256(),
+                root,
+            )
+        })
+        .collect()
+}
+
+/// A Hugging Face access token.
+///
+/// The text is never printed: [`fmt::Debug`] shows a placeholder.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// Creates a token from text, with surrounding white space removed.
+    ///
+    /// Returns `None` when the text is empty or holds a character that
+    /// cannot be part of a token, such as a space, a quote or a line break.
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let valid = !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\');
+        valid.then(|| Self(text.to_owned()))
+    }
+
+    /// Finds the token of a user who is logged in to Hugging Face.
+    ///
+    /// `env` returns the value of an environment variable, and `read`
+    /// returns the text of a file. The token is looked up in the order that
+    /// the Hugging Face tools use: `HF_TOKEN`, then the file named by
+    /// `HF_TOKEN_PATH`, then `token` in the folder `HF_HOME`, which defaults
+    /// to `huggingface` in `XDG_CACHE_HOME` or in `~/.cache`.
+    #[must_use]
+    pub fn detect(
+        env: impl Fn(&str) -> Option<String>,
+        read: impl Fn(&Path) -> Option<String>,
+    ) -> Option<Self> {
+        let set = |name: &str| env(name).filter(|value| !value.is_empty());
+        if let Some(token) = set("HF_TOKEN").and_then(|text| Self::new(&text)) {
+            return Some(token);
+        }
+        let file = set("HF_TOKEN_PATH").map(PathBuf::from).or_else(|| {
+            let home = set("HF_HOME").map(PathBuf::from).or_else(|| {
+                let cache = set("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| {
+                    let home = set("HOME").or_else(|| set("USERPROFILE"))?;
+                    Some(PathBuf::from(home).join(".cache"))
+                })?;
+                Some(cache.join("huggingface"))
+            })?;
+            Some(home.join("token"))
+        })?;
+        read(&file).and_then(|text| Self::new(&text))
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(<hidden>)")
+    }
+}
+
+/// Quotes `text` as a value in a `curl` config file.
+pub(crate) fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Starts `curl` with `config` on its standard input and its standard
+/// output in a pipe.
+fn spawn_curl(config: &str) -> Result<Child, DownloadError> {
+    let mut child = Command::new("curl")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(DownloadError::CurlMissing)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A failed write means curl has exited. Its exit code reports why.
+        let _ = stdin.write_all(config.as_bytes());
+    }
+    Ok(child)
+}
+
+/// Runs `curl` with `config` on standard input and returns what it wrote to
+/// standard output, with its exit status.
+pub(crate) fn curl_output(config: &str) -> Result<std::process::Output, DownloadError> {
+    spawn_curl(config)?
+        .wait_with_output()
+        .map_err(DownloadError::CurlMissing)
+}
+
+/// Returns the `curl` config lines that send `token`, if there is one.
+fn auth(token: Option<&Token>) -> String {
+    // `oauth2-bearer` is a credential, which curl sends to the first host
+    // only. The Hub redirects large files to another host.
+    token.map_or_else(String::new, |token| {
+        format!("oauth2-bearer = {}\n", quoted(&token.0))
+    })
+}
+
+/// Asks Hugging Face whether it accepts `token`.
+///
+/// # Errors
+///
+/// Returns an error when `curl` cannot run or the server gives an answer
+/// other than "accepted" or "not authorized".
+pub fn token_is_accepted(token: &Token) -> Result<bool, DownloadError> {
+    let url = format!("{HUB}/api/whoami-v2");
+    let config = format!(
+        "url = {}\nsilent\noutput = {}\nwrite-out = \"%{{http_code}}\"\n{}",
+        quoted(&url),
+        quoted(if cfg!(windows) { "NUL" } else { "/dev/null" }),
+        auth(Some(token))
+    );
+    // The config asks curl to write the status code to standard output.
+    let output = curl_output(&config)?;
+    let status: Option<u16> = String::from_utf8_lossy(&output.stdout).trim().parse().ok();
+    match (status, output.status.code()) {
+        (Some(200), _) => Ok(true),
+        (Some(401), _) => Ok(false),
+        (Some(status), _) if status >= 400 => Err(DownloadError::Http { url, status }),
+        (_, code) => Err(DownloadError::Curl { url, code }),
+    }
+}
+
+/// Returns the SHA-256 of the file at `path` as 64 lower-case hex digits.
+///
+/// # Errors
+///
+/// Returns the error of the operating system when the file cannot be read.
+pub fn sha256_of_file(path: &Path) -> std::io::Result<String> {
+    hash_of_file(Sha256::new(), path)
+}
+
+/// Returns the id that Git gives the content of the file at `path`, as 40
+/// lower-case hex digits.
+///
+/// The id is the SHA-1 of the text `blob`, the size of the file and a zero
+/// byte, followed by the content. Hugging Face reports it for every file of
+/// a repo, so it shows whether a local file is the one in the repo.
+///
+/// # Errors
+///
+/// Returns the error of the operating system when the file cannot be read.
+pub fn git_blob_id(path: &Path) -> std::io::Result<String> {
+    let mut hash = Sha1::new();
+    hash.update(format!("blob {}\0", std::fs::metadata(path)?.len()));
+    hash_of_file(hash, path)
+}
+
+/// Adds the content of the file at `path` to `hash` and returns the result
+/// as lower-case hex digits.
+fn hash_of_file(mut hash: impl Digest, path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    // The file is read in pieces of 1 MiB, so a large file does not need
+    // memory of its size.
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// What [`fetch`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// The file was downloaded, or a partial download was completed. Its
+    /// SHA-256 was compared when the catalogue records one.
+    Downloaded,
+    /// The file was already there with the recorded size. It was not hashed.
+    AlreadyPresent,
+}
+
+/// What happens while files are fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Progress {
+    /// The files that are being fetched have this many bytes on disk. The
+    /// number includes the data of an earlier run that is continued.
+    Received(u64),
+    /// The data of a file is complete and its SHA-256 is being computed,
+    /// which takes time for a large file.
+    Checking,
+}
+
+/// Returns the function that turns an error of the operating system into
+/// the [`DownloadError::Io`] of `path`.
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> DownloadError {
+    let path = path.to_owned();
+    move |source| DownloadError::Io { path, source }
+}
+
+/// Returns the path of the file that holds the data of `target` until the
+/// data is complete and checked.
+fn part_of(target: &Path) -> PathBuf {
+    let mut part = target.as_os_str().to_owned();
+    part.push(".part");
+    PathBuf::from(part)
+}
+
+/// Returns the size of the file at `path`, or 0 when it is not there.
+fn size_of(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |meta| meta.len())
+}
+
+/// Returns the `curl` config lines that every download shares.
+///
+/// `curl` is silent, continues a partial file and writes one line per file
+/// to standard output when the file ends: the HTTP status, its exit code
+/// for the file and the output file, separated by tabs.
+fn fetch_options(token: Option<&Token>) -> String {
+    format!(
+        "location\nfail\ncontinue-at = -\nretry = 3\nsilent\n\
+         write-out = \"%{{http_code}}\\t%{{exitcode}}\\t%{{filename_effective}}\\n\"\n{}",
+        auth(token)
+    )
+}
+
+/// What `curl` reported for one file: the HTTP status and the exit code.
+type Report = (Option<u16>, Option<i32>);
+
+/// Parses the lines that `curl` wrote for the files of one run. Returns the
+/// report of each output file.
+fn reports(stdout: &str) -> Vec<(PathBuf, Report)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let status = fields.next()?.parse().ok();
+            let exit = fields.next()?.parse().ok();
+            Some((PathBuf::from(fields.next()?), (status, exit)))
+        })
+        .collect()
+}
+
+/// Turns the report of one file into the error that it stands for.
+///
+/// The HTTP status is looked at before the exit code: with several files
+/// at a time, `curl` reports a refused file with an exit code that does not
+/// name the HTTP error.
+fn refusal(url: &str, (status, exit): Report) -> Result<(), DownloadError> {
+    let url = url.to_owned();
+    match (status, exit) {
+        (Some(status), _) if status >= 400 => Err(DownloadError::Http { url, status }),
+        (_, Some(0)) => Ok(()),
+        (_, code) => Err(DownloadError::Curl { url, code }),
+    }
+}
+
+/// Runs `curl` with `config` on standard input and calls `tick` about four
+/// times a second while it runs. Returns what `curl` wrote to standard
+/// output and its exit code.
+fn curl_watched(
+    config: &str,
+    mut tick: impl FnMut(),
+) -> Result<(String, Option<i32>), DownloadError> {
+    let mut child = spawn_curl(config)?;
+    // A thread reads the output of curl, so that a full pipe cannot stop
+    // curl while this function waits for it.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut stdout) = stdout {
+            // Output that is not text gives no reports, which the caller
+            // treats as a failed run.
+            let _ = stdout.read_to_string(&mut text);
+        }
+        text
+    });
+    let status = loop {
+        match child.try_wait().map_err(DownloadError::CurlMissing)? {
+            Some(status) => break status,
+            None => {
+                tick();
+                std::thread::sleep(POLL);
+            }
+        }
+    };
+    Ok((reader.join().unwrap_or_default(), status.code()))
+}
+
+/// Gives the complete data in `part` the name of the file of `transfer`.
+///
+/// The data must have the size of the transfer, its SHA-256 if it has one,
+/// and its Git blob id if it has one. Data with another hash is removed, so
+/// that the next run downloads the file again.
+fn accept(
+    transfer: &Transfer,
+    part: &Path,
+    on_progress: &mut impl FnMut(Progress),
+) -> Result<(), DownloadError> {
+    let target = transfer.target();
+    let found = size_of(part);
+    if found != transfer.bytes() {
+        return Err(DownloadError::SizeMismatch {
+            path: part.to_owned(),
+            expected: transfer.bytes(),
+            found,
+        });
+    }
+    if let Some(expected) = transfer.sha256() {
+        on_progress(Progress::Checking);
+        let found = sha256_of_file(part).map_err(io(part))?;
+        if !found.eq_ignore_ascii_case(expected) {
+            // Data with a wrong hash must not get the name of the file, and
+            // cannot be continued.
+            std::fs::remove_file(part).map_err(io(part))?;
+            return Err(DownloadError::HashMismatch {
+                path: target.to_owned(),
+                expected: expected.to_owned(),
+                found,
+            });
+        }
+    }
+    if let Some(expected) = transfer.git_blob.as_deref() {
+        let found = git_blob_id(part).map_err(io(part))?;
+        if !found.eq_ignore_ascii_case(expected) {
+            std::fs::remove_file(part).map_err(io(part))?;
+            return Err(DownloadError::BlobMismatch {
+                path: target.to_owned(),
+                expected: expected.to_owned(),
+                found,
+            });
+        }
+    }
+    std::fs::rename(part, target).map_err(io(target))
+}
+
+/// Creates the folder of the file of `transfer` and returns the path of its
+/// partial file.
+///
+/// A file of 0 bytes has no data to fetch, so its partial file is created
+/// here and is complete. `curl` is then not run for it.
+fn prepare(transfer: &Transfer) -> Result<PathBuf, DownloadError> {
+    let target = transfer.target();
+    if let Some(folder) = target.parent() {
+        std::fs::create_dir_all(folder).map_err(io(folder))?;
+    }
+    let part = part_of(target);
+    if transfer.bytes() == 0 {
+        std::fs::File::create(&part).map_err(io(&part))?;
+    }
+    Ok(part)
+}
+
+/// Downloads the file of one transfer, unless it is already there.
+///
+/// A file that is there with the size of the transfer is left as it is.
+/// Every other file is fetched with [`replace`].
+///
+/// # Errors
+///
+/// Returns the errors of [`replace`].
+pub fn fetch(
+    transfer: &Transfer,
+    token: Option<&Token>,
+    on_progress: impl FnMut(Progress),
+) -> Result<Outcome, DownloadError> {
+    if transfer.is_present() {
+        return Ok(Outcome::AlreadyPresent);
+    }
+    replace(transfer, token, on_progress)?;
+    Ok(Outcome::Downloaded)
+}
+
+/// Downloads the file of one transfer, also when a file is already there.
+///
+/// The data goes to a file with the extension `.part` next to the target. A
+/// partial file from an earlier run is continued. `token` is sent when it is
+/// given. The data gets the name of the file only when it has the size of
+/// the transfer, its SHA-256 if it has one, and its Git blob id if it has
+/// one. A file that is already there stays in place until then, so an
+/// interrupted download leaves it usable.
+///
+/// `curl` draws nothing. `on_progress` is called about four times a second
+/// with the bytes that are on disk, and once before the SHA-256 is
+/// computed.
+///
+/// # Errors
+///
+/// Returns an error when a folder cannot be created, `curl` cannot run, the
+/// server refuses the request, or the size or a hash does not match.
+pub fn replace(
+    transfer: &Transfer,
+    token: Option<&Token>,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<(), DownloadError> {
+    let part = prepare(transfer)?;
+    // curl cannot continue a file that is already complete.
+    if size_of(&part) != transfer.bytes() {
+        let config = format!(
+            "{}url = {}\noutput = {}\n",
+            fetch_options(token),
+            quoted(transfer.url()),
+            quoted(&part.to_string_lossy())
+        );
+        let (stdout, exit) = curl_watched(&config, || {
+            on_progress(Progress::Received(size_of(&part)));
+        })?;
+        // Without a line for the file, the exit code of curl is the report.
+        let report = reports(&stdout)
+            .pop()
+            .map_or((None, exit), |(_, report)| report);
+        refusal(transfer.url(), report)?;
+    }
+    accept(transfer, &part, &mut on_progress)
+}
+
+/// Downloads the files of several transfers with one `curl` process, which
+/// fetches up to eight files at the same time.
+///
+/// It is meant for the small files of a build, see [`SMALL_FILE`]. Each
+/// file is treated as [`fetch`] treats it: a file that is there with the
+/// size of its transfer is left, a partial file is continued, and the data
+/// gets the name of the file only when its size and hashes are right. The
+/// results are in the order of `transfers`.
+///
+/// `on_progress` is called about four times a second with the bytes on disk
+/// of the files that were not there, and once per file before its SHA-256
+/// is computed.
+///
+/// # Errors
+///
+/// Returns [`DownloadError::CurlMissing`] when `curl` cannot run. An error
+/// of one file is in the result of that file.
+pub fn fetch_all(
+    transfers: &[&Transfer],
+    token: Option<&Token>,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Vec<Result<Outcome, DownloadError>>, DownloadError> {
+    // For each transfer: its result when it is known, or its partial file.
+    let mut slots: Vec<Result<Outcome, DownloadError>> = Vec::with_capacity(transfers.len());
+    let mut parts: Vec<Option<PathBuf>> = Vec::with_capacity(transfers.len());
+    for transfer in transfers {
+        let part = if transfer.is_present() {
+            None
+        } else {
+            match prepare(transfer) {
+                Ok(part) => Some(part),
+                Err(error) => {
+                    slots.push(Err(error));
+                    parts.push(None);
+                    continue;
+                }
+            }
+        };
+        slots.push(Ok(if part.is_some() {
+            Outcome::Downloaded
+        } else {
+            Outcome::AlreadyPresent
+        }));
+        parts.push(part);
+    }
+
+    // curl cannot continue a file that is already complete.
+    let wanted: Vec<(&Transfer, &PathBuf)> = transfers
+        .iter()
+        .zip(&parts)
+        .filter_map(|(transfer, part)| Some((*transfer, part.as_ref()?)))
+        .filter(|(transfer, part)| size_of(part) != transfer.bytes())
+        .collect();
+    let mut reported = Vec::new();
+    let mut exit = Some(0);
+    if !wanted.is_empty() {
+        let mut config = format!(
+            "{}parallel\nparallel-max = {TOGETHER}\n",
+            fetch_options(token)
+        );
+        for (transfer, part) in &wanted {
+            config.push_str(&format!(
+                "url = {}\noutput = {}\n",
+                quoted(transfer.url()),
+                quoted(&part.to_string_lossy())
+            ));
+        }
+        let on_disk = || parts.iter().flatten().map(|part| size_of(part)).sum();
+        let (stdout, code) = curl_watched(&config, || on_progress(Progress::Received(on_disk())))?;
+        reported = reports(&stdout);
+        exit = code;
+    }
+
+    for ((transfer, part), slot) in transfers.iter().zip(&parts).zip(&mut slots) {
+        let Some(part) = part else { continue };
+        let fetched = wanted.iter().any(|(_, wanted)| *wanted == part);
+        let refused = if fetched {
+            // Without a line for the file, the exit code of curl is the
+            // report.
+            let report = reported
+                .iter()
+                .find(|(path, _)| path == part)
+                .map_or((None, exit), |(_, report)| *report);
+            refusal(transfer.url(), report)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = refused.and_then(|()| accept(transfer, part, &mut on_progress)) {
+            *slot = Err(error);
+        }
+    }
+    Ok(slots)
+}
+
+/// What [`check`] found for one file on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Check {
+    /// The file has the SHA-256 that the catalogue records.
+    Verified,
+    /// The file has the recorded size. The catalogue records no SHA-256 for
+    /// it.
+    SizeOnly,
+    /// The file is not there.
+    Missing,
+    /// The file does not have the recorded size.
+    WrongSize {
+        /// The size on disk, in bytes.
+        found: u64,
+    },
+    /// The file does not have the recorded SHA-256.
+    WrongHash {
+        /// The SHA-256 of the file on disk.
+        found: String,
+    },
+}
+
+/// Compares the file of `transfer` on disk with the catalogue.
+///
+/// The size is compared first. The file is hashed only when its size is
+/// right and the catalogue records a SHA-256 for it.
+///
+/// # Errors
+///
+/// Returns [`DownloadError::Io`] when the file is there and cannot be read.
+pub fn check(transfer: &Transfer) -> Result<Check, DownloadError> {
+    let target = transfer.target();
+    let found = match std::fs::metadata(target) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Check::Missing),
+        Err(error) => return Err(io(target)(error)),
+    };
+    if found != transfer.bytes() {
+        return Ok(Check::WrongSize { found });
+    }
+    let Some(expected) = transfer.sha256() else {
+        return Ok(Check::SizeOnly);
+    };
+    let found = sha256_of_file(target).map_err(io(target))?;
+    Ok(if found.eq_ignore_ascii_case(expected) {
+        Check::Verified
+    } else {
+        Check::WrongHash { found }
+    })
+}
+
+/// Returns the total size of `candidates` whose entry in `selected` is true.
+#[must_use]
+pub fn selected_size(candidates: &[Candidate<'_>], selected: &[bool]) -> Gib {
+    let bytes: u64 = candidates
+        .iter()
+        .zip(selected)
+        .filter(|(_, selected)| **selected)
+        .map(|(candidate, _)| candidate.bytes())
+        .sum();
+    Gib::from_bytes(bytes as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fit::{self, DEFAULT_CONTEXT};
+    use crate::fixtures;
+    use crate::hardware::Hardware;
+    use crate::store::Device;
+
+    const FILE_ROWS: &str = "sec/cyber,small.gguf,small.gguf,10,aa\n\
+                             sec/cyber,large.gguf,sub dir/large-00001-of-00002.gguf,30,bb\n\
+                             sec/cyber,large.gguf,sub dir/large-00002-of-00002.gguf,5,\n\
+                             gen/plain,plain.gguf,plain.gguf,7,cc\n\
+                             lab/huge,whole repo,config.json,1,\n\
+                             lab/huge,whole repo,model.safetensors,900,dd\n";
+
+    /// Returns a catalogue with an essential security model that has two
+    /// builds, a plain general model, and a lab model that no engine loads.
+    /// `files` holds the rows of `data/files.csv`.
+    fn catalogue(files: &str) -> Catalogue {
+        fixtures::catalogue(
+            "sec/cyber,f,moe,yes,high,9,security-tuned,,small.gguf\n\
+             gen/plain,f,moe,,high,5,uncensored,,plain.gguf\n\
+             lab/huge,f,moe,yes,high,1,stock,gated,whole repo\n",
+            "sec/cyber,small.gguf,gguf,10,0,rev1\n\
+             sec/cyber,large.gguf,gguf,31,11,rev1\n\
+             gen/plain,plain.gguf,gguf,12,0,rev2\n\
+             lab/huge,whole repo,safetensors,900,0,rev3\n",
+            "loader\n",
+            "loader,*,gguf,*,yes,yes,table-on-disk\n",
+        )
+        .with_files(&format!("{}{files}", fixtures::FILES))
+        .unwrap()
+    }
+
+    /// Returns the saved list of a PC with a 24 GiB GPU for `catalogue`.
+    fn saved(catalogue: &Catalogue) -> SavedList {
+        let hw = Hardware::builder()
+            .ram(Gib::new(32.0))
+            .vram(Gib::new(24.0))
+            .build()
+            .unwrap();
+        let device = Device::new(&hw, DEFAULT_CONTEXT, true);
+        SavedList::from_assessments(device, &fit::assess(catalogue, &hw, DEFAULT_CONTEXT))
+    }
+
+    /// Returns `model id / build file` of the candidates that are selected.
+    fn names(candidates: &[Candidate<'_>], selected: &[bool]) -> Vec<String> {
+        candidates
+            .iter()
+            .zip(selected)
+            .filter(|(_, selected)| **selected)
+            .map(|(c, _)| format!("{}/{}", c.model().id(), c.build().file()))
+            .collect()
+    }
+
+    #[test]
+    fn candidates_hold_the_saved_builds_then_the_models_that_do_not_run() {
+        let catalogue = catalogue(FILE_ROWS);
+        let list = saved(&catalogue);
+        let found = candidates(&catalogue, &list);
+        let rows: Vec<_> = found
+            .iter()
+            .map(|c| (c.model().id(), c.build().file(), c.fit(), c.first))
+            .collect();
+        let expected = [
+            ("sec/cyber", "small.gguf", Some(Fit::Native), true),
+            ("sec/cyber", "large.gguf", Some(Fit::TableOnDisk), false),
+            ("gen/plain", "plain.gguf", Some(Fit::Native), true),
+            ("lab/huge", "whole repo", None, true),
+        ];
+        assert_eq!(rows, expected);
+        assert_eq!(found[1].bytes(), 35);
+        assert_eq!(found[1].memory(), Some(Gib::new(20.0)));
+        assert_eq!(found[1].engines(), ["loader"]);
+        assert_eq!((found[3].memory(), found[3].engines().len()), (None, 0));
+    }
+
+    #[test]
+    fn a_saved_build_that_left_the_catalogue_is_skipped() {
+        let catalogue = catalogue(FILE_ROWS);
+        let text = saved(&catalogue)
+            .to_csv()
+            .replace("sec/cyber", "gone/model")
+            .replace("plain.gguf", "renamed.gguf");
+        let stale = SavedList::parse(&text).unwrap();
+        let found = candidates(&catalogue, &stale);
+        assert!(found.iter().all(|c| !c.is_supported()));
+        assert_eq!(found.len(), 3);
+    }
+
+    #[test]
+    fn a_preset_selects_one_build_per_model_of_the_use_case() {
+        let catalogue = catalogue(FILE_ROWS);
+        let list = saved(&catalogue);
+        let found = candidates(&catalogue, &list);
+        let pick = |preset, usecase| names(&found, &preselect(&found, preset, usecase));
+
+        assert_eq!(
+            pick(Preset::Essential, UseCase::All),
+            ["sec/cyber/small.gguf"]
+        );
+        assert_eq!(
+            pick(Preset::Supported, UseCase::All),
+            ["sec/cyber/small.gguf", "gen/plain/plain.gguf"]
+        );
+        assert_eq!(pick(Preset::All, UseCase::All).len(), 3);
+        assert_eq!(
+            pick(Preset::Supported, UseCase::Security),
+            ["sec/cyber/small.gguf"]
+        );
+        assert_eq!(
+            pick(Preset::Supported, UseCase::Coding),
+            ["gen/plain/plain.gguf"]
+        );
+        assert_eq!(
+            pick(Preset::Essential, UseCase::Coding),
+            Vec::<String>::new()
+        );
+
+        let all = preselect(&found, Preset::All, UseCase::All);
+        assert_eq!(selected_size(&found, &all), Gib::from_bytes(918.0));
+        assert_eq!("security".parse(), Ok(UseCase::Security));
+        assert!("gaming".parse::<UseCase>().is_err());
+    }
+
+    #[test]
+    fn transfers_are_pinned_to_the_commit_and_keep_the_repo_layout() {
+        let catalogue = catalogue(FILE_ROWS);
+        let list = saved(&catalogue);
+        let found = candidates(&catalogue, &list);
+        let files = transfers(found[1].model(), found[1].build(), Path::new("/models")).unwrap();
+        assert_eq!(
+            files[0].url(),
+            "https://huggingface.co/sec/cyber/resolve/rev1/sub%20dir/large-00001-of-00002.gguf"
+        );
+        assert_eq!(
+            files[0].target(),
+            Path::new("/models/sec/cyber/sub dir/large-00001-of-00002.gguf")
+        );
+        assert_eq!(
+            page(found[1].model().id()),
+            "https://huggingface.co/sec/cyber"
+        );
+        assert_eq!((files[0].bytes(), files[0].sha256()), (30, Some("bb")));
+        assert_eq!((files[1].bytes(), files[1].sha256()), (5, None));
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_folder_is_refused() {
+        for path in ["../escape.gguf", "/etc/passwd", "a/../../b", "a\\b"] {
+            let files = format!("gen/plain,plain.gguf,{path},7,\n");
+            let catalogue = catalogue(&files);
+            let list = saved(&catalogue);
+            let found = candidates(&catalogue, &list);
+            let plain = found
+                .iter()
+                .find(|c| c.model().id() == "gen/plain")
+                .unwrap();
+            let result = transfers(plain.model(), plain.build(), Path::new("/models"));
+            assert!(
+                matches!(result, Err(DownloadError::UnsafePath { .. })),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_is_validated_and_never_printed() {
+        assert!(Token::new("  hf_abcDEF123\n").is_some());
+        assert!(Token::new("").is_none());
+        assert!(Token::new("two words").is_none());
+        assert!(Token::new("quote\"inside").is_none());
+        assert!(Token::new("line\nbreak").is_none());
+        let token = Token::new("hf_secret").unwrap();
+        assert_eq!(format!("{token:?}"), "Token(<hidden>)");
+        assert_eq!(auth(Some(&token)), "oauth2-bearer = \"hf_secret\"\n");
+        assert_eq!(auth(None), "");
+    }
+
+    #[test]
+    fn a_token_is_found_in_the_order_of_the_hugging_face_tools() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        let file = |expected: &'static str| {
+            move |path: &Path| (path == Path::new(expected)).then(|| "hf_file\n".to_owned())
+        };
+        let none = |_: &Path| None;
+        let token = |text| Token::new(text);
+
+        let both = env(&[("HF_TOKEN", "hf_env"), ("HOME", "/home/u")]);
+        assert_eq!(
+            Token::detect(both, file("/home/u/.cache/huggingface/token")),
+            token("hf_env")
+        );
+        let home = env(&[("HOME", "/home/u")]);
+        assert_eq!(
+            Token::detect(home, file("/home/u/.cache/huggingface/token")),
+            token("hf_file")
+        );
+        let xdg = env(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/cache")]);
+        assert_eq!(
+            Token::detect(xdg, file("/cache/huggingface/token")),
+            token("hf_file")
+        );
+        let hf_home = env(&[("HOME", "/home/u"), ("HF_HOME", "/hf")]);
+        assert_eq!(Token::detect(hf_home, file("/hf/token")), token("hf_file"));
+        let path = env(&[("HF_HOME", "/hf"), ("HF_TOKEN_PATH", "/secret/t")]);
+        assert_eq!(Token::detect(path, file("/secret/t")), token("hf_file"));
+        assert_eq!(Token::detect(env(&[("HOME", "/home/u")]), none), None);
+        assert_eq!(Token::detect(env(&[]), none), None);
+    }
+
+    #[test]
+    fn a_file_that_is_already_there_is_not_fetched() {
+        let folder = fixtures::temp("fetch");
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join("present.bin");
+        std::fs::write(&target, b"12345").unwrap();
+        let transfer = Transfer {
+            // The address is never contacted, because the file is present.
+            url: "https://invalid.invalid/present.bin".to_owned(),
+            revision: "rev".to_owned(),
+            path: "present.bin".to_owned(),
+            target: target.clone(),
+            bytes: 5,
+            sha256: None,
+            git_blob: None,
+        };
+        let outcome = fetch(&transfer, None, |_| {});
+
+        // A complete `.part` file from an earlier run is renamed, not fetched.
+        let resumed = Transfer {
+            target: folder.join("resumed.bin"),
+            ..transfer.clone()
+        };
+        std::fs::write(folder.join("resumed.bin.part"), b"12345").unwrap();
+        let renamed = fetch(&resumed, None, |_| {});
+        let exists = resumed.is_present();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert!(matches!(outcome, Ok(Outcome::AlreadyPresent)));
+        assert!(matches!(renamed, Ok(Outcome::Downloaded)));
+        assert!(exists);
+        assert_eq!(quoted("C:\\dir\\a \"b\""), "\"C:\\\\dir\\\\a \\\"b\\\"\"");
+    }
+
+    /// The SHA-256 of `abc`.
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    /// Returns a folder for one test and a transfer of 3 bytes into it.
+    fn transfer_of_abc(test: &str, sha256: Option<&str>) -> (PathBuf, Transfer) {
+        let folder = fixtures::temp(test);
+        std::fs::create_dir_all(&folder).unwrap();
+        let transfer = Transfer {
+            // The address is never contacted: the tests put the data on disk.
+            url: "https://invalid.invalid/abc.bin".to_owned(),
+            revision: "rev".to_owned(),
+            path: "abc.bin".to_owned(),
+            target: folder.join("abc.bin"),
+            bytes: 3,
+            sha256: sha256.map(str::to_owned),
+            git_blob: None,
+        };
+        (folder, transfer)
+    }
+
+    #[test]
+    fn downloaded_data_gets_its_name_only_with_the_recorded_hash() {
+        let (folder, good) = transfer_of_abc("hash", Some(&ABC.to_uppercase()));
+        let part = folder.join("abc.bin.part");
+        let mut announced = false;
+        std::fs::write(&part, b"abc").unwrap();
+        let accepted = fetch(&good, None, |progress| {
+            announced |= progress == Progress::Checking
+        });
+        let named = good.is_present();
+        std::fs::remove_file(good.target()).unwrap();
+
+        // The same data with another recorded hash is refused and removed.
+        let bad = Transfer {
+            sha256: Some("00".repeat(32)),
+            ..good.clone()
+        };
+        std::fs::write(&part, b"abc").unwrap();
+        let refused = fetch(&bad, None, |_| {});
+        let left = (part.exists(), bad.target().exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert!(matches!(accepted, Ok(Outcome::Downloaded)));
+        assert!(announced && named);
+        match refused {
+            Err(DownloadError::HashMismatch {
+                expected, found, ..
+            }) => {
+                assert_eq!((expected, found.as_str()), ("00".repeat(32), ABC));
+            }
+            other => panic!("expected a hash mismatch, got {other:?}"),
+        }
+        assert_eq!(left, (false, false));
+    }
+
+    #[test]
+    fn a_present_file_is_replaced_only_by_data_that_passes_the_checks() {
+        let (folder, transfer) = transfer_of_abc("replace", Some(ABC));
+        // The Git blob id of `abc`.
+        let transfer = transfer.with_git_blob("f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f");
+        let part = folder.join("abc.bin.part");
+        let content = || std::fs::read(transfer.target()).unwrap();
+
+        // `fetch` leaves a file of the right size alone. `replace` does not.
+        std::fs::write(transfer.target(), b"old").unwrap();
+        std::fs::write(&part, b"abc").unwrap();
+        let kept = fetch(&transfer, None, |_| {});
+        let old = content();
+        let replaced = replace(&transfer, None, |_| {});
+        let new = content();
+        let blob = git_blob_id(transfer.target());
+
+        // Data with another Git blob id is removed, and the file stays.
+        let bad = transfer.clone().with_git_blob(&"00".repeat(20));
+        std::fs::write(&part, b"abc").unwrap();
+        let refused = replace(&bad, None, |_| {});
+        let left = (part.exists(), content());
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert_eq!(kept.unwrap(), Outcome::AlreadyPresent);
+        assert_eq!((old, new), (b"old".to_vec(), b"abc".to_vec()));
+        replaced.unwrap();
+        assert_eq!(blob.unwrap(), "f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f");
+        assert!(matches!(refused, Err(DownloadError::BlobMismatch { .. })));
+        assert_eq!(left, (false, b"abc".to_vec()));
+    }
+
+    #[test]
+    fn a_file_on_disk_is_checked_against_the_catalogue() {
+        let (folder, transfer) = transfer_of_abc("check", Some(ABC));
+        let missing = check(&transfer);
+        std::fs::write(transfer.target(), b"abcd").unwrap();
+        let wrong_size = check(&transfer);
+        std::fs::write(transfer.target(), b"abd").unwrap();
+        let wrong_hash = check(&transfer);
+        std::fs::write(transfer.target(), b"abc").unwrap();
+        let verified = check(&transfer);
+        let size_only = check(&Transfer {
+            sha256: None,
+            ..transfer.clone()
+        });
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert_eq!(missing.unwrap(), Check::Missing);
+        assert_eq!(wrong_size.unwrap(), Check::WrongSize { found: 4 });
+        let found = "a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9".to_owned();
+        assert_eq!(wrong_hash.unwrap(), Check::WrongHash { found });
+        assert_eq!(verified.unwrap(), Check::Verified);
+        assert_eq!(size_only.unwrap(), Check::SizeOnly);
+    }
+
+    #[test]
+    fn a_refused_request_says_what_is_missing() {
+        let error = |status| {
+            let url = "https://huggingface.co/pub/model/resolve/rev/file".to_owned();
+            DownloadError::Http { url, status }.to_string()
+        };
+        // The message names the page of the repo, where access is requested.
+        assert!(
+            error(401)
+                .ends_with("request access at https://huggingface.co/pub/model and pass a token")
+        );
+        assert!(error(403).ends_with("request access at https://huggingface.co/pub/model"));
+        assert_eq!(
+            error(500),
+            "HTTP 500 for https://huggingface.co/pub/model/resolve/rev/file"
+        );
+    }
+
+    #[test]
+    fn the_lines_of_curl_are_read_as_one_report_per_file() {
+        let stdout = "200\t0\t/models/a b/one.part\n404\t92\t/models/two.part\n\
+                      000\t6\t/models/three.part\nnot a report\n";
+        let found = reports(stdout);
+        let expected = [
+            (PathBuf::from("/models/a b/one.part"), (Some(200), Some(0))),
+            (PathBuf::from("/models/two.part"), (Some(404), Some(92))),
+            (PathBuf::from("/models/three.part"), (Some(0), Some(6))),
+        ];
+        assert_eq!(found, expected);
+
+        // A refused file is an HTTP error, whatever exit code curl gives.
+        let url = "https://huggingface.co/pub/model/resolve/rev/file";
+        assert!(refusal(url, (Some(200), Some(0))).is_ok());
+        assert!(refusal(url, (Some(206), Some(0))).is_ok());
+        assert!(matches!(
+            refusal(url, (Some(404), Some(92))),
+            Err(DownloadError::Http { status: 404, .. })
+        ));
+        assert!(matches!(
+            refusal(url, (Some(0), Some(6))),
+            Err(DownloadError::Curl { code: Some(6), .. })
+        ));
+        assert!(matches!(
+            refusal(url, (None, None)),
+            Err(DownloadError::Curl { code: None, .. })
+        ));
+    }
+
+    #[test]
+    fn several_files_are_accepted_each_by_its_own_checks() {
+        let (folder, good) = transfer_of_abc("together", Some(ABC));
+        let named = |name: &str, sha256: Option<&str>| Transfer {
+            path: name.to_owned(),
+            target: folder.join(name),
+            sha256: sha256.map(str::to_owned),
+            ..good.clone()
+        };
+        // The data of every file is on disk already, so curl is not run.
+        let present = named("present.bin", None);
+        let unhashed = named("unhashed.bin", None);
+        let bad = named("bad.bin", Some(&"00".repeat(32)));
+        std::fs::write(present.target(), b"abc").unwrap();
+        for transfer in [&good, &unhashed, &bad] {
+            std::fs::write(part_of(transfer.target()), b"abc").unwrap();
+        }
+        let mut checked = 0;
+        let results = fetch_all(&[&present, &good, &bad, &unhashed], None, |progress| {
+            checked += usize::from(progress == Progress::Checking);
+        });
+        let named_now = [&good, &bad, &unhashed].map(|t| t.target().exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        let results = results.unwrap();
+        assert_eq!(results.len(), 4);
+        assert!(matches!(results[0], Ok(Outcome::AlreadyPresent)));
+        assert!(matches!(results[1], Ok(Outcome::Downloaded)));
+        assert!(matches!(
+            results[2],
+            Err(DownloadError::HashMismatch { .. })
+        ));
+        assert!(matches!(results[3], Ok(Outcome::Downloaded)));
+        assert_eq!(named_now, [true, false, true]);
+        // Only the two files with a recorded SHA-256 are hashed.
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn a_file_of_no_bytes_is_made_without_a_download() {
+        // The SHA-256 and the Git blob id of no data.
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let (folder, transfer) = transfer_of_abc("empty", Some(empty));
+        let transfer = Transfer {
+            bytes: 0,
+            ..transfer
+        }
+        .with_git_blob("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        let other = Transfer {
+            path: "other.py".to_owned(),
+            target: folder.join("other.py"),
+            ..transfer.clone()
+        };
+        // The address is not valid, so a call of curl would fail.
+        let single = fetch(&transfer, None, |_| {});
+        let batch = fetch_all(&[&other], None, |_| {});
+        let sizes =
+            [&transfer, &other].map(|t| std::fs::metadata(t.target()).map(|m| m.len()).ok());
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert!(matches!(single, Ok(Outcome::Downloaded)));
+        assert!(matches!(batch.unwrap()[0], Ok(Outcome::Downloaded)));
+        assert_eq!(sizes, [Some(0), Some(0)]);
+    }
+}

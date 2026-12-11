@@ -1,0 +1,92 @@
+name: Release
+
+# Publishes a release when a version tag is pushed:
+#
+#   git tag v0.0.1
+#   git push origin v0.0.1
+#
+# The release holds the files that install.sh downloads: for each platform
+# an archive with the program and the SHA-256 of the archive, and install.sh
+# itself. CONTRIBUTING.md names the files.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version in Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          echo "Cargo.toml has version $version, and the tag is $GITHUB_REF_NAME."
+          test "v$version" = "$GITHUB_REF_NAME"
+
+  test:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: [version, test]
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Built on the arm64 runner too, so that the workflow needs one
+          # kind of macOS runner.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        run: |
+          rustup target add ${{ matrix.target }}
+          rustc --version
+
+      - name: Build and pack
+        run: tools/package.sh ${{ matrix.target }}
+
+      # The x86_64 program for macOS is built on an arm64 machine, which
+      # may not be able to run it.
+      - name: Run the program
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          tar -xzf "dist/sea-oracle-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/sea-oracle" --version
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* install.sh \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

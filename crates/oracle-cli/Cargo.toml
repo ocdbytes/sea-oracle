@@ -1,0 +1,15 @@
+[package]
+name = "oracle-cli"
+description = "Command-line interface of sea-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sea-oracle"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+oracle-core = { path = "../oracle-core" }

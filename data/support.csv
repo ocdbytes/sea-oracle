@@ -1,0 +1,31 @@
+engine,family,formats,publishers,apple,cpu_only,methods,source
+llama.cpp,*,gguf,*,yes,yes,table-on-disk;experts-in-ram;layers-in-ram,"common/arg.cpp --lazy-mode, --n-cpu-moe, --n-cpu-ffn; src/llama-model-loader.h TENSOR_READ_LAZY"
+Strata,qwen4-35b-a3b,gguf,*,no,no,table-on-disk;experts-in-ram;ssd-streaming,"docs/TERMINAL_LAUNCH.md --model-path; docs/DETAILS.md --ple-io, --expert-cache, --mmap-experts"
+Strata,qwen3.8-flash-next,gguf,*,no,no,table-on-disk;experts-in-ram;ssd-streaming,"docs/TERMINAL_LAUNCH.md --model-path; docs/DETAILS.md --ple-io, --expert-cache, --mmap-experts"
+Strata,qwen3.6-35b-a3b,gguf,*,no,no,experts-in-ram;ssd-streaming,"docs/TERMINAL_LAUNCH.md --model-path; docs/DETAILS.md --ple-io, --expert-cache, --mmap-experts; docs/QWEN36.md"
+Strata,ornith-1.5-35b-a3b,gguf,*,no,no,experts-in-ram;ssd-streaming,"docs/TERMINAL_LAUNCH.md --model-path; docs/DETAILS.md --ple-io, --expert-cache, --mmap-experts; docs/MODELS.md"
+Strata,inkling-2-mini,gguf,*,no,no,experts-in-ram,docs/MODELS.md; docs/TERMINAL_LAUNCH.md --model-path
+Project Maya,glm-5.3-flash,gguf,*,no,no,experts-in-ram;ssd-streaming,docs/SETUP.md --gguf-dir; docs/SETTINGS.md
+Project Maya,glm-5.3-flash,exl3,*,no,no,experts-in-ram;ssd-streaming,docs/SETUP.md --model-dir: an EXL3 folder at any bit rate
+Project Maya,glm-5.3,gguf,peasantsmith;unsloth,no,no,experts-in-ram;ssd-streaming,docs/GLM53.md
+Project Maya,deepseek-v4.1-flash,gguf,peasantsmith;unsloth;orcarouter,no,no,table-on-disk;experts-in-ram;ssd-streaming,docs/MODELS.md; docs/SETUP.md; docs/MEMORY.md
+Project Maya,deepseek-v4.1-flash,exl3,*,no,no,table-on-disk;experts-in-ram;ssd-streaming,docs/MODELS.md: tools/ds4/pack.py packs other EXL3 quants
+Project Maya,minimax-m3.1-flash,gguf,peasantsmith,no,no,experts-in-ram;ssd-streaming,docs/MODELS.md; docs/SETUP.md; docs/MEMORY.md
+Project Maya,minimax-m3.1-flash,exl3,*,no,no,experts-in-ram;ssd-streaming,docs/MODELS.md; docs/SETUP.md --model-dir: an EXL3 folder at any bit rate
+Project Maya,qwen4-35b-a3b,gguf,*,no,yes,experts-in-ram;ssd-streaming,docs/QWEN4.md --model-dir; README.md
+Project Maya,qwen3.8-flash-next,gguf,peasantsmith;unsloth,no,no,table-on-disk;experts-in-ram;ssd-streaming,README.md; docs/SETTINGS.md; CHANGELOG.md
+Project Maya,inkling-2-mini,gguf,peasantsmith;unsloth,no,no,experts-in-ram,docs/MODELS.md; docs/SETUP.md; docs/MEMORY.md
+Project Maya,inkling-2-small,gguf,peasantsmith;unsloth,no,no,experts-in-ram,docs/MODELS.md; docs/SETUP.md; docs/MEMORY.md
+ds4,qwen4-35b-a3b,gguf,antirez,yes,no,table-on-disk;ssd-streaming,README.md: 'you need to use the GGUF files the project produces'; docs/SSD_STREAMING.md
+ds4,qwen3.8-flash-next,gguf,antirez,yes,no,table-on-disk;ssd-streaming,README.md: 'you need to use the GGUF files the project produces'; docs/SSD_STREAMING.md
+ds4,glm-5.3-flash,gguf,antirez,yes,no,ssd-streaming,README.md: 'you need to use the GGUF files the project produces'; docs/SSD_STREAMING.md
+ds4,glm-5.3,gguf,antirez,yes,no,ssd-streaming,README.md: 'you need to use the GGUF files the project produces'; docs/SSD_STREAMING.md
+ds4,deepseek-v4.1-flash,gguf,antirez,yes,no,table-on-disk;ssd-streaming,README.md: 'you need to use the GGUF files the project produces'; docs/SSD_STREAMING.md
+ExLlamaV3,qwen4-35b-a3b,exl3,*,no,no,table-on-disk;experts-in-ram,"the Mia-AiLab Qwen4 EXL3 cards name stock ExLlamaV3 1.7.1 or newer; README.md architecture table; doc/env_vars.md EXL3_NGRAM_STREAM, --moe_cpu_offload"
+ExLlamaV3,qwen3.8-flash-next,exl3,*,no,no,table-on-disk;experts-in-ram,"README.md architecture table; doc/env_vars.md EXL3_NGRAM_STREAM, --moe_cpu_offload"
+ExLlamaV3,glm-5.3-flash,exl3,*,no,no,experts-in-ram,"README.md architecture table; doc/env_vars.md EXL3_NGRAM_STREAM, --moe_cpu_offload"
+ExLlamaV3,inkling-2-mini,exl3,*,no,no,experts-in-ram,"README.md architecture table; doc/env_vars.md EXL3_NGRAM_STREAM, --moe_cpu_offload"
+ExLlamaV3,inkling-2-small,exl3,*,no,no,experts-in-ram,"README.md architecture table; doc/env_vars.md EXL3_NGRAM_STREAM, --moe_cpu_offload"
+TensorFold,nemotron-3.5-lightning-30b-a3b,safetensors,nvidia,no,no,,docs/supported-models.md: one GB10 checked
+TensorFold,nemotron-3.5-super-120b-a12b,safetensors,nvidia,no,no,,docs/supported-models.md: one or two GB10s
+vLLM / SGLang,*,safetensors,*,no,no,,the model cards of the lab repos name both servers; not checked for each repo

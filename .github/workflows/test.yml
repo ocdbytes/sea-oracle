@@ -1,0 +1,50 @@
+name: Test
+
+# Runs the checks of AGENTS.md on Linux and on macOS, then installs the
+# program from source and runs it once. The release workflow calls this
+# workflow before it builds.
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The runner has the stable Rust toolchain. clippy and rustfmt are
+      # added in case its image lacks one of them.
+      - name: Set up Rust
+        run: |
+          rustup component add clippy rustfmt
+          rustc --version
+
+      - name: Check the formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Check the scripts
+        run: sh -n install.sh && sh -n tools/package.sh
+
+      # This runs the detection of memory and disk on the runner, which no
+      # unit test does.
+      - name: Install from source and run the program
+        run: |
+          SEA_ORACLE_BIN_DIR="$RUNNER_TEMP/bin" ./install.sh --source
+          "$RUNNER_TEMP/bin/sea-oracle" --version
+          SEA_ORACLE_HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/bin/sea-oracle" analyse
