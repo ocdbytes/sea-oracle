@@ -20,9 +20,8 @@ use crate::style::{Painter, Style};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
 pub struct Args {
-    /// Location of the downloads [default: ~/.sea-oracle/models]
-    #[arg(long, value_name = "PATH")]
-    dir: Option<String>,
+    #[command(flatten)]
+    location: paths::Location,
 }
 
 /// What a command prints for a location without recorded builds.
@@ -120,7 +119,7 @@ fn check_files(builds: &[(String, Vec<Transfer>)], paint: Painter) -> Result<Tal
 /// Returns an error when the location is not known, the record or a file
 /// cannot be read, or a file is missing or differs from the record.
 pub fn run(args: &Args, paint: Painter) -> Result<()> {
-    let root = paths::location(args.dir.as_deref())?;
+    let root = args.location.path()?;
     let builds = recorded(&Installed::load(&root)?, &root)?;
     let label = |text: &str| paint.paint(Style::DIM, format!("{text:<9} "));
     outln!("{}{}", label("Location"), paths::display(&root, paths::env));
@@ -183,7 +182,10 @@ mod tests {
     fn parses_the_options() {
         let args: Args = parse("--dir /mnt/models").unwrap();
         let expected = Args {
-            dir: Some("/mnt/models".to_owned()),
+            location: paths::Location {
+                dir: Some("/mnt/models".to_owned()),
+                disk: None,
+            },
         };
         assert_eq!(args, expected);
         assert!(parse::<Args>("--frobnicate").is_err());

@@ -4,8 +4,8 @@
 
 - `curl`. The install command uses it. `download` and `update` need version
   7.75 or newer.
-- To build from source: a Rust toolchain. The code is tested with Rust 1.100.
-  Older versions were not tested.
+- To build from source: a Rust toolchain and a C compiler. The code is tested
+  with Rust 1.100. Older versions were not tested.
 - To regenerate the catalogue files: Python 3.
 
 ## With one command
@@ -27,7 +27,8 @@ the release states. It needs no Rust toolchain and no clone of the repository.
 | Linux on x86-64 | `sea-oracle-x86_64-unknown-linux-musl.tar.gz` |
 | Linux on ARM 64-bit | `sea-oracle-aarch64-unknown-linux-musl.tar.gz` |
 
-On another platform the script stops. Build from source there.
+On another platform the script stops. On macOS or Linux with another
+processor, build from source. Windows is not supported.
 
 ## From a clone
 

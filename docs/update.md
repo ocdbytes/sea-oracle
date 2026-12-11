@@ -58,6 +58,14 @@ reachable, or a build is incomplete.
 - When a changed build has another size, the memory rules of `analyse` are
   applied to it again. The report says when the build fits worse than before.
 - A small file that you edited counts as changed, and is fetched again.
+- A build that came by torrent is updated like any other. The record does
+  not say where a file came from, and `update` does not read a torrent. It
+  compares the recorded SHA-256 with the one that Hugging Face publishes
+  now, and fetches the new file from Hugging Face.
+- A torrent describes the files of one commit and never changes. So when a
+  large file of a repo is replaced, the torrent file of that repo in the
+  location is removed. [`seed`](seed.md) then asks the torrent index again,
+  and seeds the repo only when the index has a torrent of the new files.
 - A newer model in another repo is not an update. It comes with a new version
   of `sea-oracle`.
 - An updated file is the one in the repo now, and not the one that the
@@ -68,6 +76,7 @@ reachable, or a build is incomplete.
 | Option | Effect |
 |---|---|
 | `--dir PATH` | Location of the downloads. Default: `~/.sea-oracle/models`. |
+| `--disk [NAME]` | The folder `sea-oracle/models` on an attached disk, in place of `--dir`. See [An attached disk](download.md#an-attached-disk). |
 | `--with-hf-token` | Send your Hugging Face token when files are fetched. Gated repos need it. |
 | `--dry-run` | Show what changed and stop. |
 | `--yes` | Do not ask before the files are replaced. |

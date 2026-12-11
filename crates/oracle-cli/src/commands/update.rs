@@ -24,7 +24,7 @@ use std::path::Path;
 
 use oracle_core::Gib;
 use oracle_core::catalogue::{Build, Catalogue};
-use oracle_core::download::{self, Progress, Token, Transfer};
+use oracle_core::download::{self, Token, Transfer};
 use oracle_core::fit;
 use oracle_core::hardware::{self, Hardware};
 use oracle_core::installed::Installed;
@@ -40,9 +40,8 @@ use crate::style::{Painter, Style};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
 pub struct Args {
-    /// Location of the downloads [default: ~/.sea-oracle/models]
-    #[arg(long, value_name = "PATH")]
-    dir: Option<String>,
+    #[command(flatten)]
+    location: paths::Location,
 
     /// Send your Hugging Face token, which gated repos need
     ///
@@ -407,14 +406,8 @@ fn execute(
                 transfer.path(),
                 paint.paint(Style::DIM, file_size(transfer.bytes()))
             );
-            let result = download::replace(transfer, token, |progress| match progress {
-                Progress::Received(bytes) => meter.received(bytes),
-                Progress::Checking => {
-                    meter.clear();
-                    outln!("  {}", paint.paint(Style::DIM, "checking the SHA-256"));
-                }
-                _ => {}
-            });
+            let result =
+                download::replace(transfer, token, |progress| meter.report(progress, paint));
             // A file that failed counts with 0 bytes.
             meter.finish(if result.is_ok() { transfer.bytes() } else { 0 });
             match result {
@@ -432,6 +425,11 @@ fn execute(
                         std::slice::from_ref(transfer),
                     )?;
                     installed.save(root)?;
+                    // The torrent file of the repo describes the file that
+                    // was replaced, so `seed` must ask for the torrent again.
+                    if transfer.is_for_torrent() {
+                        let _ = std::fs::remove_file(download::torrent_file(root, &plan.model)?);
+                    }
                 }
                 Err(error) => {
                     failed += 1;
@@ -451,7 +449,7 @@ fn execute(
 /// read or written, a build could not be checked, the location has too
 /// little free space, the token is refused or a file failed.
 pub fn run(args: &Args, paint: Painter) -> Result<()> {
-    let root = paths::location(args.dir.as_deref())?;
+    let root = args.location.path()?;
     let mut installed = Installed::load(&root)?;
     outln!(
         "{}{}",
@@ -562,7 +560,10 @@ mod tests {
         let line = "--dir /mnt/models --with-hf-token --dry-run --yes";
         let args: Args = parse(line).unwrap();
         let expected = Args {
-            dir: Some("/mnt/models".to_owned()),
+            location: paths::Location {
+                dir: Some("/mnt/models".to_owned()),
+                disk: None,
+            },
             with_hf_token: true,
             dry_run: true,
             yes: true,

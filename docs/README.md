@@ -6,9 +6,10 @@ This folder is the user guide. Each command has one page.
 |---|---|
 | [Install](install.md) | The requirements, the install command and how to remove the program |
 | [`analyse`](analyse.md) | Which builds this machine runs, and how. Start here. |
-| [`download`](download.md) | The selection screen, the options, gated repos and the token |
+| [`download`](download.md) | The selection screen, the options, attached disks, torrent mirrors, gated repos and the token |
 | [`verify`](verify.md) | Check the downloaded files again |
 | [`update`](update.md) | Fetch the files that changed on Hugging Face |
+| [`seed`](seed.md) | Upload downloaded builds to other peers by BitTorrent |
 | [Files on your machine](files.md) | What `sea-oracle` writes, and where |
 | [Development](development.md) | The project layout, the checks and the workflows |
 
@@ -21,6 +22,7 @@ download   fetches the builds you choose and records every file
    |
 verify     checks the files against the record, at any later time
 update     fetches the files that changed on Hugging Face, after you confirm
+seed       uploads the downloaded builds to other peers by BitTorrent
 ```
 
 ## Options of every command
@@ -30,11 +32,22 @@ update     fetches the files that changed on Hugging Face, after you confirm
 | `--color WHEN` | Colour the output: `auto`, `always` or `never`. `auto` colours on a terminal, unless `NO_COLOR` is set or `TERM` is `dumb`. |
 | `--help` | Print the options of the command. |
 
+## The download location
+
+`download`, `verify`, `update` and `seed` work on one download location.
+Give the same location to each of them.
+
+| Option | Location |
+|---|---|
+| none | `~/.sea-oracle/models` |
+| `--dir PATH` | The folder `PATH` |
+| `--disk [NAME]` | The folder `sea-oracle/models` on an attached disk. Without `NAME`, the only attached disk. See [An attached disk](download.md#an-attached-disk). |
+
 ## Other documents
 
 - [`models.md`](../models.md) holds the model list and every rule that the
   tool applies, with sources. Section 12 has the memory rules. Section 13 has
-  the rules of `download`, `verify` and `update`.
+  the rules of `download`, `verify`, `update` and `seed`.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) explains how to add a model or an
   engine.
 - [`AGENTS.md`](../AGENTS.md) gives the same instructions to coding agents.

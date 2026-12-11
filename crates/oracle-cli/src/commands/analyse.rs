@@ -42,7 +42,7 @@ pub struct Args {
 
     /// Free disk space in GiB [default: detected]
     #[arg(long, value_name = "GIB")]
-    disk: Option<Gib>,
+    free_disk: Option<Gib>,
 
     /// CPU and GPU share one memory pool [default on Apple Silicon]
     #[arg(long)]
@@ -90,7 +90,7 @@ impl Args {
         if let Some(vram) = self.vram {
             builder = builder.vram(vram);
         }
-        if let Some(disk) = self.disk {
+        if let Some(disk) = self.free_disk {
             builder = builder.disk(disk);
         }
         if let Some(reserve) = self.reserve {
@@ -238,7 +238,7 @@ fn hardware_lines(hw: &Hardware, context: Gib, overridden: bool, paint: Painter)
     };
     let disk = match hw.disk() {
         Some(disk) => format!("{disk:.1} GiB free"),
-        None => "free space unknown; pass --disk GIB".to_owned(),
+        None => "free space unknown; pass --free-disk GIB".to_owned(),
     };
     // A GPU with its own memory has a reserve of its own.
     let separate_gpu = !hw.is_shared() && !hw.is_cpu_only();
@@ -403,10 +403,12 @@ mod tests {
 
     #[test]
     fn parses_sizes_and_flags() {
-        let line = "--ram 32 --vram 7.5 --reserve 6 --gpu-reserve 0.5 --context 4 --all";
+        let line = "--ram 32 --vram 7.5 --free-disk 500 --reserve 6 --gpu-reserve 0.5 \
+                    --context 4 --all";
         let expected = Args {
             ram: Some(Gib::new(32.0)),
             vram: Some(Gib::new(7.5)),
+            free_disk: Some(Gib::new(500.0)),
             reserve: Some(Gib::new(6.0)),
             gpu_reserve: Some(Gib::new(0.5)),
             context: Some(Gib::new(4.0)),
@@ -423,6 +425,8 @@ mod tests {
         assert!(parse::<Args>("--ram abc").is_err());
         assert!(parse::<Args>("--ram -4").is_err());
         assert!(parse::<Args>("--frobnicate").is_err());
+        // `--disk` names an attached disk in the other commands.
+        assert!(parse::<Args>("--disk 500").is_err());
     }
 
     #[test]

@@ -422,6 +422,7 @@ pub struct Model {
     category: Category,
     gated: bool,
     verified: bool,
+    license: String,
     revision: String,
     default_build: usize,
     builds: Vec<Build>,
@@ -484,6 +485,22 @@ impl Model {
     /// Returns true when the repo asks for a login before it serves files.
     pub fn is_gated(&self) -> bool {
         self.gated
+    }
+
+    /// Returns the licence tag of the repo, as in the `license` column, or
+    /// an empty text when the catalogue has none.
+    pub fn license(&self) -> &str {
+        &self.license
+    }
+
+    /// Returns true when the files of the repo may be fetched and shared by
+    /// BitTorrent: the licence is `apache-2.0` or `mit`, and the repo is not
+    /// gated.
+    ///
+    /// Both licences allow redistribution. A torrent of a gated repo would
+    /// go around the access request of its publisher.
+    pub fn allows_torrent(&self) -> bool {
+        !self.gated && matches!(self.license.as_str(), "apache-2.0" | "mit")
     }
 
     /// Returns true when the publisher is a well-known lab, as recorded in
@@ -703,6 +720,7 @@ impl Catalogue {
                     category: row.parse("category")?,
                     gated: row.text("notes")?.split("; ").any(|note| note == "gated"),
                     verified: row.optional("verified") == Some("verified"),
+                    license: row.optional("license").unwrap_or_default().to_owned(),
                     revision,
                     default_build,
                     builds,
@@ -811,6 +829,16 @@ mod tests {
             .filter(|m| m.is_verified())
             .count();
         assert!(gated > 0 && verified > 0 && verified < catalogue.models().len());
+        // The licence decides whether a torrent may be used. No gated repo
+        // allows one, whatever its licence.
+        let torrent = catalogue.models().iter().filter(|m| m.allows_torrent());
+        assert_eq!(torrent.clone().count(), 73);
+        assert!(torrent.clone().all(|m| !m.is_gated()));
+        assert!(
+            torrent
+                .into_iter()
+                .all(|m| ["apache-2.0", "mit"].contains(&m.license()))
+        );
     }
 
     #[test]

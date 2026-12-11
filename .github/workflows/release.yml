@@ -2,15 +2,20 @@ name: Release
 
 # Publishes a release when a version tag is pushed:
 #
-#   git tag v0.0.1
-#   git push origin v0.0.1
+#   git tag v0.0.2
+#   git push origin v0.0.2
 #
 # The release holds the files that install.sh downloads: for each platform
 # an archive with the program and the SHA-256 of the archive, and install.sh
-# itself. CONTRIBUTING.md names the files.
+# itself. docs/development.md names the files.
 on:
   push:
     tags: ["v*"]
+  # A run that is started by hand builds the four programs and publishes
+  # nothing. Use it to try the builds before a tag is pushed:
+  #
+  #   gh workflow run release.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,6 +28,10 @@ jobs:
       - name: Check that the tag is the version in Cargo.toml
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            echo "This run is not for a tag: it builds the programs and publishes nothing."
+            exit 0
+          fi
           echo "Cargo.toml has version $version, and the tag is $GITHUB_REF_NAME."
           test "v$version" = "$GITHUB_REF_NAME"
 
@@ -53,6 +62,12 @@ jobs:
           rustup target add ${{ matrix.target }}
           rustc --version
 
+      # The BitTorrent library compiles C code, and a static Linux build
+      # needs the C compiler for musl.
+      - name: Install the C compiler for the static Linux build
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Build and pack
         run: tools/package.sh ${{ matrix.target }}
 
@@ -72,6 +87,8 @@ jobs:
 
   publish:
     needs: build
+    # Only a run for a tag publishes.
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write

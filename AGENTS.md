@@ -43,10 +43,12 @@ The code is a Cargo workspace with two crates.
 | File | Content |
 |---|---|
 | `catalogue.rs` | Loads the five CSV files |
-| `hardware.rs` | Describes and detects a machine |
+| `hardware.rs` | Describes and detects a machine and its attached disks |
 | `fit.rs` | Decides which builds the machine can run |
 | `store.rs` | Saves that result, with the device |
 | `download.rs` | Chooses builds, fetches their files and checks them |
+| `mirror.rs` | Asks the torrent index for the torrents of repos |
+| `torrent.rs` | The BitTorrent client: fetches files of a torrent, seeds files where they are on disk, and keeps the torrent file of a repo. The only file that uses `librqbit`, `tokio` and `anyhow`. |
 | `installed.rs` | The record of the downloaded files of a location |
 | `update.rs` | Compares that record with the files on Hugging Face now |
 | `popularity.rs` | Reads the current likes from Hugging Face for the selection screen |
@@ -61,8 +63,8 @@ Rules:
 
 - **A rule goes into `oracle-core`, and its output into `oracle-cli`.**
 - **The rules are specified in `models.md`:** the memory rules in section 12,
-  and the rules of `download`, `verify` and `update` in section 13. When you
-  change a rule in the core crate, change that section too.
+  and the rules of `download`, `verify`, `update` and `seed` in section 13.
+  When you change a rule in the core crate, change that section too.
 - **The user guide is in `docs`,** with one page per command. When you change
   the options or the output of a command, or `install.sh`, change the page in
   `docs`, and not the README.
@@ -71,16 +73,26 @@ Rules:
 - **Print with `outln!` and `out!`, and not with `println!`,** so that the
   program ends quietly when its output is piped into a program that stops
   reading.
-- **Dependencies.** The core crate has three: `sha2`, for the SHA-256 of a
-  file, `sha1`, for the Git blob id that Hugging Face reports for a file, and
-  `serde_json`, for the answers of the Hugging Face API. The command-line
+- **The live screen.** `download` and `seed` show a screen while they work,
+  in `src/commands/live.rs`. While it is open, `outln!` gives each line to
+  the screen, which prints the lines when it closes. Write nothing to the
+  terminal in another way while a screen can be open: ask `live::progress`
+  or `live::stage` first, as `Meter` and `seed` do.
+- **Dependencies.** The core crate has six: `sha2`, for the SHA-256 of a
+  file, `sha1`, for the Git blob id that Hugging Face reports for a file,
+  `serde_json`, for the answers of web APIs, `librqbit`, the BitTorrent
+  client, `tokio`, the runtime that `librqbit` needs, and `anyhow`, the
+  error type in the storage interface of `librqbit`. The command-line
   crate has two: `clap`, for the command line, and `crossterm`, for the
-  selection screen and for reading a token without showing it. Do not write
-  a hash function or a JSON parser by hand. Do not add a dependency for
-  something that a few lines can do.
+  selection screen, the live screen and for reading a token without showing
+  it. Do not write a hash function, a JSON parser or a network protocol by
+  hand. Do not add a dependency for something that a few lines can do.
+- **A torrent is only a transport.** Data from a torrent gets the name of a
+  file only through `download::accept`, which checks the SHA-256 of the
+  catalogue or the record. Keep every use of `librqbit` in `torrent.rs`.
 - **Tests must not write to the user's files.** When you try a command, set
   `SEA_ORACLE_HOME` to a temporary folder, and pass `--dir` with a temporary
-  folder to `download`, `verify` and `update`.
+  folder to `download`, `verify`, `update` and `seed`.
 - **Releases.** `install.sh` downloads the files that `tools/package.sh`
   writes and the release workflow publishes. `docs/development.md` names
   them. Keep the three in step.
