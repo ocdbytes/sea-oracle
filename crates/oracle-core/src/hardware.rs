@@ -4,7 +4,8 @@
 //!
 //! - A GPU with its own memory, next to the system RAM.
 //! - One pool that CPU and GPU share, as on Apple Silicon.
-//! - No GPU. The model then runs from system RAM.
+//! - No GPU, or a GPU whose memory is not above its reserve. The model then
+//!   runs from system RAM.
 //!
 //! [`Hardware::detect`] probes the machine and returns a [`HardwareBuilder`].
 //! The caller can replace any detected value before it builds the
@@ -15,9 +16,12 @@
 //! the tool or the operating system.
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::Gib;
 
@@ -34,6 +38,9 @@ const VRAM_RESERVE_SMALL: Gib = Gib::new(1.5);
 const VRAM_RESERVE_LARGE: Gib = Gib::new(1.0);
 /// The largest card that gets [`VRAM_RESERVE_SMALL`].
 const SMALL_CARD: Gib = Gib::new(16.0);
+/// The longest time that a system tool may run. Without a limit, a `df` on
+/// a network disk that does not answer never ends.
+const TOOL_LIMIT: Duration = Duration::from_secs(10);
 
 /// The error returned when a [`Hardware`] cannot be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,11 +131,13 @@ impl Hardware {
         self.reserve
     }
 
-    /// Returns true when the machine has no GPU memory and no shared pool.
+    /// Returns true when the machine has no usable GPU memory and no shared
+    /// pool.
     ///
-    /// A model then runs on the CPU from system RAM.
+    /// A GPU whose memory is not above its reserve counts as no GPU. A model
+    /// then runs on the CPU from system RAM.
     pub fn is_cpu_only(&self) -> bool {
-        !self.shared && self.vram == Gib::ZERO
+        !self.shared && self.gpu_pool() == Gib::ZERO
     }
 
     /// Returns the GPU memory that is left to the driver and the desktop.
@@ -273,13 +282,46 @@ impl HardwareBuilder {
     }
 }
 
-/// Runs a command and returns its standard output, or `None` when it fails.
-fn output_of(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    output
-        .status
+/// Runs a command and returns its standard output, or `None` when it fails
+/// or does not end within [`TOOL_LIMIT`].
+fn output_of<S: AsRef<OsStr>>(program: &str, args: &[S]) -> Option<String> {
+    output_within(program, args, TOOL_LIMIT)
+}
+
+/// Runs a command and returns its standard output, or `None` when it fails
+/// or does not end within `limit`. The command is then killed.
+fn output_within<S: AsRef<OsStr>>(program: &str, args: &[S], limit: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // A thread reads the output, so that a full pipe cannot block the child.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                // Not waited for: a tool that hangs in a system call can outlive the signal.
+                let _ = child.kill();
+                return None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?.ok()?;
+    status
         .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parses a number of bytes, as printed by `sysctl -n`.
@@ -313,6 +355,10 @@ fn parse_nvidia_smi(text: &str) -> Gib {
 ///
 /// `path` need not exist yet: the nearest folder above it that exists is
 /// measured.
+///
+/// The path follows `--`, so that a relative path that starts with `-` is
+/// not read as an option. It is passed as it is, and not as text, so that a
+/// path that is not UTF-8 names the same folder.
 fn df(path: &Path) -> Option<String> {
     // The last ancestor of a relative path is empty and stands for the
     // current folder.
@@ -326,7 +372,16 @@ fn df(path: &Path) -> Option<String> {
             }
         })
         .find(|ancestor| ancestor.exists())?;
-    output_of("df", &["-P", "-k", &existing.to_string_lossy()])
+    let option = OsStr::new;
+    output_of(
+        "df",
+        &[
+            option("-P"),
+            option("-k"),
+            option("--"),
+            existing.as_os_str(),
+        ],
+    )
 }
 
 /// Returns the free space of the disk that holds `path`.
@@ -341,8 +396,11 @@ pub fn free_disk(path: &Path) -> Option<Gib> {
 ///
 /// The output has a header line, then one line with the columns filesystem,
 /// blocks, used, available, capacity and mount point, with the sizes in KiB.
+/// The name of a file system can hold spaces, so the available space is
+/// found from the capacity in percent, which follows it.
 fn parse_df(text: &str) -> Option<Gib> {
-    let available = text.lines().nth(1)?.split_whitespace().nth(3)?;
+    let (sizes, _) = text.lines().nth(1)?.split_once("% ")?;
+    let available = sizes.split_whitespace().rev().nth(1)?;
     available.parse().ok().map(Gib::from_kib)
 }
 
@@ -461,7 +519,7 @@ fn parse_proc_mounts(text: &str) -> Vec<Mount> {
 /// they cannot be read.
 fn mounts() -> Vec<Mount> {
     if cfg!(target_os = "macos") {
-        output_of("mount", &[]).map_or_else(Vec::new, |text| parse_mount(&text))
+        output_of::<&str>("mount", &[]).map_or_else(Vec::new, |text| parse_mount(&text))
     } else {
         std::fs::read_to_string("/proc/mounts")
             .map_or_else(|_| Vec::new(), |text| parse_proc_mounts(&text))
@@ -489,8 +547,15 @@ pub fn disks() -> Vec<Mount> {
 #[must_use]
 pub fn mount_of(path: &Path) -> Option<Mount> {
     let text = df(path)?;
-    let point = Path::new(parse_df_point(&text)?);
-    mounts().into_iter().find(|mount| mount.point == point)
+    mount_at(mounts(), Path::new(parse_df_point(&text)?))
+}
+
+/// Returns the file system that is visible at the mount point `point`.
+///
+/// A point can be listed twice, for example by `autofs` and then by the
+/// file system that it mounted. The last entry is the visible one.
+fn mount_at(mounts: Vec<Mount>, point: &Path) -> Option<Mount> {
+    mounts.into_iter().rfind(|mount| mount.point == point)
 }
 
 /// Returns the memory of all AMD GPUs, read from sysfs below `drm`.
@@ -498,6 +563,10 @@ pub fn mount_of(path: &Path) -> Option<Mount> {
 /// The amdgpu driver writes the VRAM of each card in bytes to
 /// `card<N>/device/mem_info_vram_total`. `drm` is `/sys/class/drm` on a real
 /// system.
+///
+/// A card whose memory is not above [`VRAM_RESERVE_SMALL`] adds nothing,
+/// because it has no usable memory by itself. This keeps an integrated GPU
+/// with a small memory carve-out out of the sum.
 fn amd_vram(drm: &Path) -> Gib {
     let Ok(entries) = std::fs::read_dir(drm) else {
         return Gib::ZERO;
@@ -519,6 +588,7 @@ fn amd_vram(drm: &Path) -> Gib {
                 .parse::<f64>()
                 .ok()
         })
+        .filter(|bytes| Gib::from_bytes(*bytes) > VRAM_RESERVE_SMALL)
         .sum();
     Gib::from_bytes(bytes)
 }
@@ -534,7 +604,10 @@ fn nvidia_vram() -> Gib {
 
 fn detect_macos() -> HardwareBuilder {
     // Apple Silicon has one memory pool. An Intel Mac is treated as CPU only.
-    let apple = cfg!(target_arch = "aarch64");
+    // The x86_64 build also runs on Apple Silicon, under Rosetta, so the
+    // processor is read at run time too.
+    let apple = cfg!(target_arch = "aarch64")
+        || output_of("sysctl", &["-n", "hw.optional.arm64"]).is_some_and(|text| text.trim() == "1");
     HardwareBuilder {
         name: output_of("sysctl", &["-n", "machdep.cpu.brand_string"])
             .map(|name| name.trim().to_owned())
@@ -597,6 +670,30 @@ mod tests {
         assert!(hw.is_cpu_only());
         assert_eq!(hw.gpu_pool(), Gib::ZERO);
         assert_eq!(hw.ram_pool(), Gib::new(26.0));
+    }
+
+    #[test]
+    fn a_gpu_without_usable_memory_is_cpu_only() {
+        let card = |vram: f64| Hardware::builder().ram(Gib::new(32.0)).vram(Gib::new(vram));
+        // The default reserve of 1.5 GiB leaves nothing of these cards.
+        for vram in [0.5, 1.5] {
+            let hw = card(vram).build().unwrap();
+            assert!(hw.is_cpu_only(), "{vram} GiB");
+            assert_eq!(hw.ram_pool(), Gib::new(26.0));
+        }
+        assert!(!card(2.0).build().unwrap().is_cpu_only());
+        let hw = card(0.5).gpu_reserve(Gib::new(0.25)).build().unwrap();
+        assert!(!hw.is_cpu_only());
+    }
+
+    #[test]
+    fn a_card_of_exactly_16_gib_keeps_the_reserve_of_a_small_card() {
+        let reserve = |vram: f64| {
+            let builder = Hardware::builder().ram(Gib::new(32.0)).vram(Gib::new(vram));
+            builder.build().unwrap().gpu_reserve()
+        };
+        assert_eq!(reserve(16.0), Gib::new(1.5));
+        assert_eq!(reserve(16.5), Gib::new(1.0));
     }
 
     #[test]
@@ -680,9 +777,27 @@ mod tests {
                       /dev/disk4s2 100 40 60 40%    /Volumes/My Disk\n";
         assert_eq!(parse_df_point(spaced), Some("/Volumes/My Disk"));
         assert_eq!(parse_df_point("Filesystem\n"), None);
+        let share = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                     //u@nas/My Share 1000000 400000 600000 40% /Volumes/My Share\n";
+        assert_eq!(parse_df(share), Some(Gib::from_kib(600_000.0)));
+        assert_eq!(parse_df_point(share), Some("/Volumes/My Share"));
 
         assert_eq!(parse_bytes("25769803776\n"), Some(Gib::new(24.0)));
         assert_eq!(parse_bytes("n/a"), None);
+    }
+
+    #[test]
+    fn a_tool_is_stopped_at_the_time_limit() {
+        let started = Instant::now();
+        assert_eq!(
+            output_within("sleep", &["30"], Duration::from_millis(100)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(output_of("echo", &["read"]), Some("read\n".to_owned()));
+        assert_eq!(output_of::<&str>("false", &[]), None);
+        let large = output_of("sh", &["-c", "head -c 300000 /dev/zero"]);
+        assert_eq!(large.map(|text| text.len()), Some(300_000));
     }
 
     #[test]
@@ -757,6 +872,21 @@ mod tests {
     }
 
     #[test]
+    fn the_last_mount_of_a_point_is_the_visible_one() {
+        let linux = "systemd-1 /boot/efi autofs rw,relatime 0 0\n\
+                     /dev/nvme0n1p1 /boot/efi vfat rw,relatime 0 0\n\
+                     /dev/nvme0n1p2 / ext4 rw,relatime 0 0\n";
+        let mount = mount_at(parse_proc_mounts(linux), Path::new("/boot/efi")).unwrap();
+        assert_eq!(mount.kind(), "vfat");
+
+        let macos = "map -hosts on /net/disk (autofs, nosuid, automounted, nobrowse)\n\
+                     /dev/disk5s1 on /net/disk (msdos, local, nodev, nosuid)\n";
+        let mount = mount_at(parse_mount(macos), Path::new("/net/disk")).unwrap();
+        assert_eq!(mount.kind(), "msdos");
+        assert_eq!(mount_at(parse_mount(macos), Path::new("/net")), None);
+    }
+
+    #[test]
     fn amd_vram_sums_the_cards_and_skips_connectors() {
         let drm = crate::fixtures::temp("drm");
         let write = |card: &str, bytes: &str| {
@@ -767,6 +897,9 @@ mod tests {
         write("card0", "17163091968\n");
         write("card1", "8589934592\n");
         write("card0-DP-1", "999999999999\n");
+        // An integrated GPU with 512 MiB, and a card of exactly the reserve.
+        write("card3", "536870912\n");
+        write("card4", "1610612736\n");
         std::fs::create_dir_all(drm.join("card2").join("device")).unwrap();
 
         let total = amd_vram(&drm);

@@ -100,7 +100,7 @@ impl Popularity {
             text.push_str(&csv::write_record(&record));
             text.push('\n');
         }
-        std::fs::write(path, text)
+        crate::write_atomic(path, text.as_bytes())
     }
 }
 

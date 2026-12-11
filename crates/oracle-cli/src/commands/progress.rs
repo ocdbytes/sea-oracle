@@ -28,7 +28,7 @@ const MIB: f64 = 1024.0 * 1024.0;
 
 /// Draws the progress of a download of several files.
 #[derive(Debug)]
-pub struct Meter {
+pub(super) struct Meter {
     /// The bytes that the whole download has to fetch.
     total: u64,
     /// The bytes of the files that are finished.
@@ -52,7 +52,8 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn new(total: u64) -> Self {
+    /// Creates the meter of a download of `total` bytes.
+    pub(super) fn new(total: u64) -> Self {
         Self {
             total,
             finished: 0,
@@ -69,7 +70,7 @@ impl Meter {
     /// Shows a report of the core for the files that are being fetched: the
     /// bytes on disk and the peers on the line, and the start of the hash
     /// check as a line of its own.
-    pub fn report(&mut self, progress: Progress, paint: Painter) {
+    pub(super) fn report(&mut self, progress: Progress, paint: Painter) {
         match progress {
             Progress::Received(bytes) => self.received(bytes),
             Progress::Peers(peers) => self.note(plural(peers as usize, "peer")),
@@ -83,7 +84,7 @@ impl Meter {
 
     /// Records that the files that are being fetched have `bytes` on disk,
     /// and redraws the line with the speed and the time that is left.
-    pub fn received(&mut self, bytes: u64) {
+    pub(super) fn received(&mut self, bytes: u64) {
         self.record(bytes);
         let now = Instant::now();
         let fetched = (self.finished + self.current).saturating_sub(self.earlier);
@@ -104,7 +105,7 @@ impl Meter {
     /// It is for small files. Their speed is set by the start of each
     /// transfer, so it says nothing about the time that the large files
     /// need.
-    pub fn received_small(&mut self, bytes: u64) {
+    pub(super) fn received_small(&mut self, bytes: u64) {
         self.record(bytes);
         self.draw();
     }
@@ -123,7 +124,7 @@ impl Meter {
     /// Records that the files that were being fetched are finished and have
     /// `bytes` together, and removes the line. A file that failed counts
     /// with 0 bytes.
-    pub fn finish(&mut self, bytes: u64) {
+    pub(super) fn finish(&mut self, bytes: u64) {
         if !self.started {
             // Nothing was reported, so nothing was fetched in this run.
             self.earlier += bytes;
@@ -141,7 +142,7 @@ impl Meter {
     /// Sets the text that is drawn at the end of the line until the files
     /// that are being fetched are finished, and redraws the line when the
     /// text is new.
-    pub fn note(&mut self, text: String) {
+    pub(super) fn note(&mut self, text: String) {
         if self.note != text {
             self.note = text;
             self.draw();
@@ -149,7 +150,7 @@ impl Meter {
     }
 
     /// Removes the line from the screen, so that other text can be printed.
-    pub fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         if self.drawn > 0 {
             out!("\r{:width$}\r", "", width = self.drawn);
             self.drawn = 0;
@@ -161,7 +162,8 @@ impl Meter {
     fn speed(&self) -> Option<f64> {
         let (first, last) = (self.samples.front()?, self.samples.back()?);
         let span = last.0.duration_since(first.0);
-        (span >= WARM_UP).then(|| (last.1 - first.1) as f64 / span.as_secs_f64())
+        // The bytes on disk are fewer after a file was started again.
+        (span >= WARM_UP).then(|| last.1.saturating_sub(first.1) as f64 / span.as_secs_f64())
     }
 
     fn draw(&mut self) {

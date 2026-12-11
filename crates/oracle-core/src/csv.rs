@@ -2,6 +2,10 @@
 //!
 //! The files are written by tools that quote a field when it holds a comma or
 //! a double quote. No field holds a line break, so one line is one record.
+//!
+//! The reader also reads the saved list, the record of a location and the
+//! likes. Their texts are printed, so a field with a control character is
+//! an error.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -95,7 +99,8 @@ fn split_record(line: &str) -> Vec<String> {
 /// Formats `fields` as one CSV record, without a line break.
 ///
 /// A field is put in double quotes when it holds a comma, a double quote or
-/// a line break.
+/// a line break. [`read`] refuses a record with a line break, so the
+/// callers write no such field.
 pub(crate) fn write_record(fields: &[&str]) -> String {
     fields
         .iter()
@@ -114,9 +119,10 @@ pub(crate) fn write_record(fields: &[&str]) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`CatalogueError::MissingHeader`] when the text is empty, and
+/// Returns [`CatalogueError::MissingHeader`] when the text is empty,
 /// [`CatalogueError::FieldCount`] when a record has a different number of
-/// fields than the header.
+/// fields than the header, and [`CatalogueError::InvalidValue`] when a field
+/// holds a control character.
 pub(crate) fn read(file: &'static str, text: &str) -> Result<Vec<Record>, CatalogueError> {
     let mut lines = text.lines().enumerate().filter(|(_, l)| !l.is_empty());
     let (_, header) = lines.next().ok_or(CatalogueError::MissingHeader { file })?;
@@ -132,11 +138,19 @@ pub(crate) fn read(file: &'static str, text: &str) -> Result<Vec<Record>, Catalo
                     expected: header.len(),
                 });
             }
-            Ok(Record {
+            let record = Record {
                 file,
                 line: index + 1,
                 fields: header.iter().cloned().zip(fields).collect(),
-            })
+            };
+            let bad = record
+                .fields
+                .iter()
+                .find(|(_, value)| value.chars().any(char::is_control));
+            match bad {
+                Some((column, _)) => Err(record.invalid(column, "it holds a control character")),
+                None => Ok(record),
+            }
         })
         .collect()
 }

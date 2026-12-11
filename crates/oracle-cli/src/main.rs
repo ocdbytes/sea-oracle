@@ -4,6 +4,9 @@
 //! command into an exit code. The commands are in [`commands`], one file or
 //! folder per command. The logic they call is in the `oracle-core` crate.
 
+#![forbid(unsafe_code)]
+#![warn(missing_debug_implementations, rust_2018_idioms, unreachable_pub)]
+
 /// Prints a line to standard output.
 ///
 /// Unlike `println!`, it does not panic when the output cannot be written.
@@ -43,6 +46,7 @@ mod commands;
 mod paths;
 mod style;
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -70,22 +74,52 @@ fn stdout_failed(error: &std::io::Error) -> ! {
     if error.kind() == std::io::ErrorKind::BrokenPipe {
         std::process::exit(0);
     }
-    eprintln!("error: cannot write to standard output: {error}");
+    // `eprintln!` would panic when standard error is closed as well.
+    let _ = writeln!(
+        std::io::stderr(),
+        "error: cannot write to standard output: {error}"
+    );
     std::process::exit(1);
+}
+
+/// Makes a panic and the signals SIGTERM and SIGHUP put the terminal back
+/// before the program ends. SIGINT is left alone: on a screen, Ctrl-C is a
+/// key.
+fn restore_terminal_at_the_end() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        commands::live::close();
+        commands::restore_terminal();
+        report(panic);
+    }));
+
+    use signal_hook::consts::{SIGHUP, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP]) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            commands::live::close();
+            commands::restore_terminal();
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
+    });
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    restore_terminal_at_the_end();
     match commands::run(&cli.command, style::Painter::stdout(cli.color)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let paint = style::Painter::stderr(cli.color);
-            eprintln!("{} {error}", paint.paint(style::Style::RED, "error:"));
+            let mut text = format!("{} {error}", paint.paint(style::Style::RED, "error:"));
             let mut source = error.source();
             while let Some(cause) = source {
-                eprintln!("  caused by: {cause}");
+                text.push_str(&format!("\n  caused by: {cause}"));
                 source = cause.source();
             }
+            let _ = writeln!(std::io::stderr(), "{text}");
             ExitCode::FAILURE
         }
     }
@@ -126,6 +160,10 @@ mod tests {
             parse("sea-oracle update --dry-run").unwrap().command,
             commands::Command::Update(_)
         ));
+        assert!(matches!(
+            parse("sea-oracle seed --minutes 5").unwrap().command,
+            commands::Command::Seed(_)
+        ));
         assert!(parse("sea-oracle frobnicate").is_err());
         assert!(parse("sea-oracle").is_err());
     }
@@ -137,7 +175,7 @@ mod tests {
             color("sea-oracle analyse").unwrap(),
             clap::ColorChoice::Auto
         );
-        for command in ["analyse", "download", "verify", "update"] {
+        for command in ["analyse", "download", "verify", "update", "seed"] {
             let line = format!("sea-oracle {command} --color never");
             assert_eq!(color(&line).unwrap(), clap::ColorChoice::Never);
         }
@@ -151,9 +189,9 @@ mod fixtures {
 
     use crate::style::Painter;
 
-    pub const FILES: &str = "model,build_file,path,bytes,sha256\n";
+    pub(crate) const FILES: &str = "model,build_file,path,bytes,sha256\n";
 
-    pub fn catalogue(models: &str, builds: &str, engines: &str, support: &str) -> Catalogue {
+    pub(crate) fn catalogue(models: &str, builds: &str, engines: &str, support: &str) -> Catalogue {
         let models = format!(
             "model,family,arch,essential,credibility,likes,category,notes,one_build_file\n{models}"
         );
@@ -163,11 +201,13 @@ mod fixtures {
         Catalogue::from_csv(&models, &builds, &engines, &support).unwrap()
     }
 
-    pub fn temp(name: &str) -> std::path::PathBuf {
+    pub(crate) fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("oracle-{name}-{}", std::process::id()))
     }
 
-    pub fn env(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+    pub(crate) fn env(
+        vars: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> {
         move |name| {
             vars.iter()
                 .find(|(key, _)| *key == name)
@@ -175,7 +215,7 @@ mod fixtures {
         }
     }
 
-    pub fn plain() -> Painter {
+    pub(crate) fn plain() -> Painter {
         Painter::stdout(clap::ColorChoice::Never)
     }
 }

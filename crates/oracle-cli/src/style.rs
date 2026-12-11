@@ -15,25 +15,26 @@ use clap::ColorChoice;
 /// A text style, held as the parameters of an ANSI "select graphic rendition"
 /// sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Style(&'static str);
+pub(crate) struct Style(&'static str);
 
 impl Style {
-    pub const BOLD: Self = Self("1");
+    /// Bold text, for names and headings.
+    pub(crate) const BOLD: Self = Self("1");
     /// Dim text, for labels and secondary information.
-    pub const DIM: Self = Self("2");
+    pub(crate) const DIM: Self = Self("2");
     /// Bold green text.
-    pub const GREEN: Self = Self("1;32");
+    pub(crate) const GREEN: Self = Self("1;32");
     /// Bold cyan text.
-    pub const CYAN: Self = Self("1;36");
+    pub(crate) const CYAN: Self = Self("1;36");
     /// Bold yellow text.
-    pub const YELLOW: Self = Self("1;33");
+    pub(crate) const YELLOW: Self = Self("1;33");
     /// Bold magenta text.
-    pub const MAGENTA: Self = Self("1;35");
+    pub(crate) const MAGENTA: Self = Self("1;35");
     /// Bold red text.
-    pub const RED: Self = Self("1;31");
+    pub(crate) const RED: Self = Self("1;31");
     /// Bold text with foreground and background swapped, for the row under
     /// a cursor.
-    pub const SELECTED: Self = Self("1;7");
+    pub(crate) const SELECTED: Self = Self("1;7");
 }
 
 /// The light end of the blue gradient of the logo, as red, green and blue.
@@ -46,19 +47,23 @@ const BLUES: [u8; 6] = [117, 111, 75, 69, 33, 27];
 
 /// Applies styles to text, or leaves the text plain when styling is off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Painter {
+pub(crate) struct Painter {
     enabled: bool,
     /// True when the terminal says that it shows 24-bit colours.
     truecolor: bool,
 }
 
 impl Painter {
-    pub fn stdout(choice: ColorChoice) -> Self {
+    /// Returns the painter for standard output, with the colour rules of
+    /// `choice`.
+    pub(crate) fn stdout(choice: ColorChoice) -> Self {
         let terminal = std::io::stdout().is_terminal();
         Self::resolve(choice, terminal, |name| std::env::var(name).ok())
     }
 
-    pub fn stderr(choice: ColorChoice) -> Self {
+    /// Returns the painter for standard error, with the colour rules of
+    /// `choice`.
+    pub(crate) fn stderr(choice: ColorChoice) -> Self {
         let terminal = std::io::stderr().is_terminal();
         Self::resolve(choice, terminal, |name| std::env::var(name).ok())
     }
@@ -82,7 +87,8 @@ impl Painter {
         Self { enabled, truecolor }
     }
 
-    pub fn paint(self, style: Style, text: impl Display) -> String {
+    /// Returns `text` in `style`, or as it is when colours are off.
+    pub(crate) fn paint(self, style: Style, text: impl Display) -> String {
         if self.enabled {
             format!("\x1b[{}m{text}\x1b[0m", style.0)
         } else {
@@ -95,7 +101,7 @@ impl Painter {
     /// `position` runs from 0.0, the light end, to 1.0, the deep end. A
     /// terminal with 24-bit colours gets the exact colour, and every other
     /// one the nearest of six blues of the 256-colour palette.
-    pub fn blue(self, position: f32, text: impl Display) -> String {
+    pub(crate) fn blue(self, position: f32, text: impl Display) -> String {
         if !self.enabled {
             return text.to_string();
         }

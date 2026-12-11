@@ -116,11 +116,11 @@ SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF,Qwen3.8-Flash-Next-GSQ-RCO-abl
 ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF,whole repo,gguf,55.2,26.8,gguf header,bba88856f8c3c0c9e40e45f82d05e228b814ac43
 huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-IQ1_S.gguf,gguf,86.7,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
 huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-IQ1_M.gguf,gguf,90.9,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
-huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-IQ2_XXS.gguf,gguf,94.8,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
-huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-Q2_K_XL.gguf,gguf,101.2,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
+huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-IQ2_XXS.gguf,gguf,94.9,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
+huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-Q2_K_XL.gguf,gguf,101.3,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
 huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-IQ3_XXS.gguf,gguf,112.1,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
 huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-Q3_K_XL.gguf,gguf,137.4,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
-huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-IQ4_XS.gguf,gguf,146.0,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
+huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-IQ4_XS.gguf,gguf,146.1,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
 huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-Q4_K_XL.gguf,gguf,186.0,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
 huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-Q5_K_XL.gguf,gguf,223.8,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
 huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF,GLM-5.3-Flash-UD-Q6_K_XL.gguf,gguf,271.8,0.0,no table in gguf header,c43a994637c10f5c376b7a471b3afc7663f80b9b
@@ -221,7 +221,7 @@ bartowski/j4n4_Flux-35B-A3B-CyberAgent-GGUF,j4n4_Flux-35B-A3B-CyberAgent-Q6_K_S.
 bartowski/j4n4_Flux-35B-A3B-CyberAgent-GGUF,j4n4_Flux-35B-A3B-CyberAgent-Q6_K.gguf,gguf,49.7,20.3,gguf header,06689ba27c5fb3a787d5b7ab51a2883200fa59b2
 bartowski/j4n4_Flux-35B-A3B-CyberAgent-GGUF,j4n4_Flux-35B-A3B-CyberAgent-Q6_K_L.gguf,gguf,51.1,20.3,gguf header,06689ba27c5fb3a787d5b7ab51a2883200fa59b2
 bartowski/j4n4_Flux-35B-A3B-CyberAgent-GGUF,j4n4_Flux-35B-A3B-CyberAgent-Q8_0.gguf,gguf,55.9,20.3,gguf header,06689ba27c5fb3a787d5b7ab51a2883200fa59b2
-bartowski/j4n4_Flux-35B-A3B-CyberAgent-GGUF,j4n4_Flux-35B-A3B-CyberAgent-bf16.gguf,gguf,104.1,38.1,gguf header,06689ba27c5fb3a787d5b7ab51a2883200fa59b2
+bartowski/j4n4_Flux-35B-A3B-CyberAgent-GGUF,j4n4_Flux-35B-A3B-CyberAgent-bf16.gguf,gguf,105.1,38.1,gguf header,06689ba27c5fb3a787d5b7ab51a2883200fa59b2
 HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive,Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ2_M.gguf,gguf,10.9,0.0,no table in gguf header,f12a584fecbeb5f20001130d8ecd66c9327ae685
 HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive,Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q2_K_P.gguf,gguf,14.0,0.0,no table in gguf header,f12a584fecbeb5f20001130d8ecd66c9327ae685
 HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive,Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ3_M.gguf,gguf,14.4,0.0,no table in gguf header,f12a584fecbeb5f20001130d8ecd66c9327ae685
@@ -421,8 +421,8 @@ orcarouter/Qwen4-35B-A3B-abliterated-GGUF,Qwen4-35B-A3B-abliterated-Mix-33G.gguf
 0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF,RVN-BF16.gguf,gguf,50.1,0.0,no table in gguf header,ab8d7bd81d03117501e4da60cccdff4c80f0eea0
 0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF,RVN-F16-mtp.gguf,gguf,50.5,0.0,no table in gguf header,ab8d7bd81d03117501e4da60cccdff4c80f0eea0
 0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF,RVN-BF16-mtp.gguf,gguf,50.5,0.0,no table in gguf header,ab8d7bd81d03117501e4da60cccdff4c80f0eea0
-orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF,DeepSeek-V4.1-Flash-1017-abliterated-Mix-128G.gguf,gguf,208.6,103.0,assumed: smallest table measured in the family,322384b8013a3e79baf1858ee7c759e1f5c8fbeb
-orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF,DeepSeek-V4.1-Flash-1017-abliterated-Mix-256G.gguf,gguf,321.9,103.0,assumed: smallest table measured in the family,322384b8013a3e79baf1858ee7c759e1f5c8fbeb
+orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF,DeepSeek-V4.1-Flash-1017-abliterated-Mix-128G.gguf,gguf,209.1,103.0,assumed: smallest table measured in the family,322384b8013a3e79baf1858ee7c759e1f5c8fbeb
+orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF,DeepSeek-V4.1-Flash-1017-abliterated-Mix-256G.gguf,gguf,322.6,103.0,assumed: smallest table measured in the family,322384b8013a3e79baf1858ee7c759e1f5c8fbeb
 nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-Grok4.7-DSV4Pro-K3-SFT-RLOO-MTP-DFlash2,Qwen3.8-27B-Coder390-EfficientThink-Q2LynnStyle-MTP.gguf,gguf,12.4,0.0,no table in gguf header,7eced947d7132dffbc2c0ea4db332081360afbf8
 nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-Grok4.7-DSV4Pro-K3-SFT-RLOO-MTP-DFlash2,Qwen3.8-27B-Coder390-Q3LynnStyle16G-MTP.gguf,gguf,12.4,0.0,no table in gguf header,7eced947d7132dffbc2c0ea4db332081360afbf8
 nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-Grok4.7-DSV4Pro-K3-SFT-RLOO-MTP-DFlash2,Qwen3.8-27B-Coder390-EfficientThink-Q2LynnStyle-Q8MTP.gguf,gguf,12.6,0.0,no table in gguf header,7eced947d7132dffbc2c0ea4db332081360afbf8
@@ -444,9 +444,9 @@ huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Swift-Qwen3.8-Flash-Next
 huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf,gguf,78.0,26.8,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
 huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-UD-IQ4_XS.gguf,gguf,87.2,26.8,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
 huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf,gguf,103.7,26.8,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
-huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-UD-Q5_K_XL.gguf,gguf,146.8,50.7,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
-huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-UD-Q6_K_XL.gguf,gguf,156.9,50.7,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
-huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-Q8_0.gguf,gguf,174.7,50.7,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
+huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-UD-Q5_K_XL.gguf,gguf,147.4,50.7,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
+huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-UD-Q6_K_XL.gguf,gguf,157.5,50.7,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
+huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,Qwen3.8-Flash-Next-Q8_0.gguf,gguf,175.3,50.7,gguf header,cbc7fba13f1939ac3fa42b18d77ccf43847d74ef
 huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF,DeepSeek-V4.1-Flash-1017-UD-IQ1_S.gguf,gguf,217.0,103.0,gguf header,73fa239749dfc09e847ea5e1149626d064224d92
 huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF,DeepSeek-V4.1-Flash-1017-UD-IQ1_M.gguf,gguf,233.2,103.0,gguf header,73fa239749dfc09e847ea5e1149626d064224d92
 synthetic0x/Qwen4-35B-A3B-Heretic-GGUF,Qwen4-35B-A3B-Heretic-IQ1_M.gguf,gguf,19.3,10.7,gguf header,92d5a6c6dd014ae2b13dfb5a29a1e192dcf483f5

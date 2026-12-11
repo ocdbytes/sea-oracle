@@ -22,15 +22,16 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, MoveTo};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::Print;
-use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen};
 use crossterm::{execute, queue};
 
+use super::{FULL_SCREEN, clip, restore_terminal, terminal_is};
 use crate::style::{Painter, Style};
 
 /// The logo: an anchor, as `install.sh` and the README show it.
@@ -106,7 +107,8 @@ fn screen() -> MutexGuard<'static, Option<Screen>> {
 
 /// Closes the screen when dropped, also when the command ends with an error.
 #[derive(Debug)]
-pub struct Live(());
+#[must_use = "the screen closes when the value is dropped"]
+pub(crate) struct Live(());
 
 impl Drop for Live {
     fn drop(&mut self) {
@@ -124,7 +126,7 @@ impl Drop for Live {
 /// Returns `None`, and opens nothing, when the output or the input is not a
 /// terminal, the terminal is a dumb one, or the window is smaller than 50
 /// columns and 14 rows. The command then prints its lines as usual.
-pub fn start(title: &str, info: Vec<String>, hint: &str, paint: Painter) -> Option<Live> {
+pub(crate) fn start(title: &str, info: Vec<String>, hint: &str, paint: Painter) -> Option<Live> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return None;
     }
@@ -136,8 +138,9 @@ pub fn start(title: &str, info: Vec<String>, hint: &str, paint: Painter) -> Opti
         return None;
     }
     terminal::enable_raw_mode().ok()?;
+    terminal_is(FULL_SCREEN);
     if execute!(io::stdout(), EnterAlternateScreen, Hide).is_err() {
-        let _ = terminal::disable_raw_mode();
+        restore_terminal();
         return None;
     }
     let mut opened = Screen {
@@ -161,7 +164,7 @@ pub fn start(title: &str, info: Vec<String>, hint: &str, paint: Painter) -> Opti
 /// lines gives several.
 ///
 /// Returns false when no screen is open: the caller then prints the line.
-pub fn log(text: &str) -> bool {
+pub(crate) fn log(text: &str) -> bool {
     let mut screen = screen();
     let Some(screen) = screen.as_mut() else {
         return false;
@@ -174,7 +177,7 @@ pub fn log(text: &str) -> bool {
 /// Sets what is being done now. The first line is the heading.
 ///
 /// Returns false when no screen is open.
-pub fn stage(lines: Vec<String>) -> bool {
+pub(crate) fn stage(lines: Vec<String>) -> bool {
     let mut screen = screen();
     let Some(screen) = screen.as_mut() else {
         return false;
@@ -189,7 +192,7 @@ pub fn stage(lines: Vec<String>) -> bool {
 /// Sets the progress: `done` of `total` bytes, and the text under the bar.
 ///
 /// Returns false when no screen is open.
-pub fn progress(done: u64, total: u64, text: &str) -> bool {
+pub(crate) fn progress(done: u64, total: u64, text: &str) -> bool {
     let mut screen = screen();
     let Some(screen) = screen.as_mut() else {
         return false;
@@ -208,17 +211,43 @@ enum Key {
     Detach,
 }
 
-/// Returns what a key does: `q` and Ctrl-C stop, and `d` detaches.
+/// Returns what a key does: `q` and Ctrl-C stop, and `d` detaches. A letter
+/// counts in both cases, and only without Ctrl or Alt.
 fn key(pressed: KeyEvent) -> Option<Key> {
     if pressed.kind != KeyEventKind::Press {
         return None;
     }
+    let held = |modifier| pressed.modifiers.contains(modifier);
     match pressed.code {
-        KeyCode::Char('q') => Some(Key::Stop),
-        KeyCode::Char('c') if pressed.modifiers.contains(KeyModifiers::CONTROL) => Some(Key::Stop),
-        KeyCode::Char('d') => Some(Key::Detach),
+        KeyCode::Char('c') if held(KeyModifiers::CONTROL) => Some(Key::Stop),
+        _ if held(KeyModifiers::CONTROL) || held(KeyModifiers::ALT) => None,
+        KeyCode::Char('q' | 'Q') => Some(Key::Stop),
+        KeyCode::Char('d' | 'D') => Some(Key::Detach),
         _ => None,
     }
+}
+
+/// Closes the screen at once and prints its lines, for a panic and for a
+/// signal that ends the program.
+///
+/// The caller may be the thread that holds the screen, so the lock is not
+/// waited for long. Without it, only the terminal is restored.
+pub(crate) fn close() {
+    for _ in 0..20 {
+        let open = match SCREEN.try_lock() {
+            Ok(open) => Some(open),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut open) = open {
+            if let Some(screen) = open.take() {
+                screen.leave();
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    restore_terminal();
 }
 
 /// Reads the keys while the screen is open, and draws a state that was not
@@ -282,11 +311,12 @@ fn stop() {
     let _ = writeln!(out, "{}", text.trim_end());
     let _ = out.flush();
     drop(open);
-    // The exit code of `kill` says nothing: the signal reaches it too.
-    if Command::new("kill").args(["-INT", "0"]).status().is_ok() {
+    // `kill` is built into the shell. A program of that name is not on every system.
+    let kill = Command::new("sh").args(["-c", "kill -INT 0"]).status();
+    if kill.is_ok() {
         std::thread::sleep(GRACE);
     }
-    // Without `kill`, or when the signal did not end the command: 130 is
+    // Without a shell, or when the signal did not end the command: 130 is
     // the exit code of a command that Ctrl-C ended.
     std::process::exit(130);
 }
@@ -296,9 +326,7 @@ impl Screen {
     /// command there.
     fn leave(self) {
         let mut out = io::stdout();
-        // Nothing useful can be done when the terminal cannot be restored.
-        let _ = execute!(out, Show, LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
+        restore_terminal();
         for line in &self.lines {
             if writeln!(out, "{line}").is_err() {
                 break;
@@ -438,18 +466,9 @@ fn bar(done: u64, total: u64, width: usize, paint: Painter) -> String {
     text
 }
 
-/// Shortens `text` to `width` characters and marks the cut with `…`.
-fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
-}
-
 /// Shortens a line that holds style sequences to `width` characters that
-/// are shown, and marks the cut with `…`. The sequences are kept, and the
-/// style is ended after the cut.
+/// are shown, and marks the cut with `…`. The sequences are kept, and a
+/// style is ended after the cut. A line without a sequence gets none.
 fn clip_styled(text: &str, width: usize) -> String {
     let mut shown = 0;
     let mut in_sequence = false;
@@ -465,6 +484,9 @@ fn clip_styled(text: &str, width: usize) -> String {
     if visible <= width {
         return text.to_owned();
     }
+    if width == 0 {
+        return String::new();
+    }
     let mut out = String::new();
     in_sequence = false;
     for c in text.chars() {
@@ -479,7 +501,10 @@ fn clip_styled(text: &str, width: usize) -> String {
             break;
         }
     }
-    out.push_str("…\x1b[0m");
+    out.push('…');
+    if out.contains('\x1b') {
+        out.push_str("\x1b[0m");
+    }
     out
 }
 
@@ -572,8 +597,8 @@ mod tests {
         assert_eq!(clip_styled(line, 13), line);
         assert_eq!(clip_styled(line, 8), "\x1b[1;32mdone\x1b[0m, c…\x1b[0m");
         assert_eq!(clip_styled(line, 3), "\x1b[1;32mdo…\x1b[0m");
-        assert_eq!(clip_styled("plain text", 6), "plain…\x1b[0m");
-        assert_eq!(clip("plain text", 6), "plain…");
+        assert_eq!(clip_styled("plain text", 6), "plain…");
+        assert_eq!(clip_styled(line, 0), "");
     }
 
     #[test]
@@ -593,6 +618,19 @@ mod tests {
         );
         assert_eq!(pressed(KeyCode::Char('c'), KeyModifiers::NONE), None);
         assert_eq!(pressed(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(
+            pressed(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            Some(Key::Stop)
+        );
+        assert_eq!(
+            pressed(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            Some(Key::Detach)
+        );
+        assert_eq!(pressed(KeyCode::Char('d'), KeyModifiers::CONTROL), None);
+        assert_eq!(pressed(KeyCode::Char('q'), KeyModifiers::CONTROL), None);
+        assert_eq!(pressed(KeyCode::Char('q'), KeyModifiers::ALT), None);
+        close();
+        restore_terminal();
         // With no screen open, a line is left to the caller.
         assert!(!log("a line") && !stage(Vec::new()) && !progress(0, 1, ""));
     }

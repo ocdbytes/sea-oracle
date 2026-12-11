@@ -22,14 +22,14 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::Gib;
-use crate::catalogue::{Build, Catalogue, Engine, Method, Model, UnknownValueError};
+use crate::catalogue::{Build, Catalogue, Engine, Method, Model, UnknownValueError, named};
 use crate::hardware::Hardware;
 
 /// The default memory kept free for the context cache and compute buffers.
 ///
-/// The real need grows with the context length. One model card counts about
-/// 2 GB for a context of 32K to 64K tokens. `models.md` section 12 gives the
-/// source.
+/// The real need grows with the context length. The engines document the
+/// cache size per token, and 2 GiB covers a context of 32K tokens for the
+/// models that fit one GPU. `models.md` section 12.4 gives the sources.
 pub const DEFAULT_CONTEXT: Gib = Gib::new(2.0);
 
 /// How a build fits into the memory of a machine, from best to worst.
@@ -88,10 +88,7 @@ impl FromStr for Fit {
     ///
     /// Returns an error when the text is not the name of a fit.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|fit| fit.name() == text)
-            .ok_or_else(|| UnknownValueError::new(text))
+        named(Self::ALL, Self::name, text)
     }
 }
 
@@ -165,8 +162,8 @@ fn fit_with(
     if !engine.loads(model, build, hw) {
         return (Fit::None, None);
     }
-    // Without a GPU the system RAM is the only pool, and it takes the place
-    // of GPU memory in the rules.
+    // Without usable GPU memory the system RAM is the only pool, and it
+    // takes the place of GPU memory in the rules.
     let (gpu, ram) = if hw.is_cpu_only() {
         (hw.ram_pool(), Gib::ZERO)
     } else {
@@ -300,7 +297,7 @@ fn picks<'a>(
 /// Checks every model of `catalogue` against `hw`.
 ///
 /// `context` is the memory kept free for the context cache and compute
-/// buffers. [`DEFAULT_CONTEXT`] suits a context of 32K to 64K tokens.
+/// buffers. [`DEFAULT_CONTEXT`] suits a context of 32K tokens.
 ///
 /// Returns at least one assessment per model, and one more for each further
 /// fit that lets a larger build of the model run. The order is: best fit
@@ -499,6 +496,74 @@ mod tests {
         assert_eq!(found[0].build().size(), Gib::new(20.0));
         assert_eq!(found[0].engines().len(), 1);
         assert_eq!(found[0].engines()[0].name(), "plain");
+    }
+
+    #[test]
+    fn a_gpu_without_usable_memory_counts_as_no_gpu() {
+        // The default reserve of 1.5 GiB leaves nothing of a 0.5 GiB card.
+        let weak_gpu = Hardware::builder()
+            .ram(Gib::new(32.0))
+            .vram(Gib::new(0.5))
+            .build()
+            .unwrap();
+        let catalogue = catalogue("big", "moe", "gguf", &[(20.0, 0.0), (31.0, 11.0)]);
+        let found = assess(&catalogue, &weak_gpu, DEFAULT_CONTEXT);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].fit(), Fit::Native);
+        assert_eq!(found[0].build().size(), Gib::new(20.0));
+        assert_eq!(found[0].engines().len(), 1);
+        assert_eq!(found[0].engines()[0].name(), "plain");
+    }
+
+    #[test]
+    fn a_machine_without_a_gpu_has_no_second_pool() {
+        // `cpu` runs without a GPU and offers every method. 26 GiB are usable.
+        let support = "cpu,*,gguf,*,yes,yes,table-on-disk;experts-in-ram;ssd-streaming\n";
+        let no_gpu = Hardware::builder().ram(Gib::new(32.0)).build().unwrap();
+        let fits = |size: f64, table: f64| {
+            let rows = format!("a/b,file.gguf,gguf,{size},{table},r\n");
+            let models = "a/b,big,moe,,high,1,stock,,\n";
+            let catalogue = crate::fixtures::catalogue(models, &rows, "cpu\n", support);
+            fits_on(&no_gpu, &catalogue)
+        };
+        assert_eq!(fits(31.0, 11.0), [(Fit::TableOnDisk, 31.0)]);
+        // 30 GiB and the context do not fit, and no second pool takes a part.
+        assert_eq!(fits(30.0, 0.0), [(Fit::SsdStreaming, 30.0)]);
+    }
+
+    #[test]
+    fn a_split_leaves_the_table_out_when_the_engine_reads_it_from_disk() {
+        // 60 GiB do not fit in the 49 GiB of both pools. 45 GiB without the
+        // table do, and `full` offers both methods.
+        let catalogue = catalogue("big", "moe", "gguf", &[(60.0, 15.0)]);
+        let found = assess(&catalogue, &pc(), DEFAULT_CONTEXT);
+        assert_eq!(found[0].fit(), Fit::SplitWithRam);
+        assert_eq!(found[0].memory(), Some(Gib::new(45.0)));
+    }
+
+    #[test]
+    fn engines_with_the_same_fit_report_the_smallest_memory() {
+        // Both engines split 40 GiB with RAM. Only `both` leaves the table out.
+        let support = "ram,*,gguf,*,yes,no,experts-in-ram\n\
+                       both,*,gguf,*,yes,no,table-on-disk;experts-in-ram\n";
+        let catalogue = crate::fixtures::catalogue(
+            "a/b,big,moe,,high,1,stock,,\n",
+            "a/b,file.gguf,gguf,40,10,r\n",
+            "ram\nboth\n",
+            support,
+        );
+        let found = assess(&catalogue, &pc(), DEFAULT_CONTEXT);
+        assert_eq!(found[0].fit(), Fit::SplitWithRam);
+        assert_eq!(found[0].engines().len(), 2);
+        assert_eq!(found[0].memory(), Some(Gib::new(30.0)));
+    }
+
+    #[test]
+    fn the_smallest_build_is_reported_when_no_build_runs() {
+        // A dense model has no experts to stream.
+        let builds = [(120.0, 0.0), (90.0, 0.0), (100.0, 0.0)];
+        let found = fits_on(&pc(), &catalogue("big", "dense", "gguf", &builds));
+        assert_eq!(found, [(Fit::None, 90.0)]);
     }
 
     #[test]

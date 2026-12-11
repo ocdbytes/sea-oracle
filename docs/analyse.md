@@ -59,7 +59,17 @@ other programs.
 
 The command detects the system memory on macOS and Linux. It detects
 GPU memory for NVIDIA cards through `nvidia-smi`, and for AMD cards on Linux.
-For another GPU, pass `--vram`.
+It adds up the memory of several cards, and leaves out an AMD card with
+1.5 GiB or less, such as an integrated GPU with a small share of the RAM. For
+another GPU, pass `--vram`.
+
+A GPU whose memory is not above the GPU reserve has no usable memory. The
+models then run on the CPU from system RAM, as on a machine without a GPU, and
+the `Memory` line says so:
+
+```text
+Memory    32.0 GiB RAM, 26.0 GiB usable. The 0.5 GiB GPU has no usable memory: models run on the CPU
+```
 
 The `Disk` line is the free space of the disk that holds the folder you run
 the command in. A build that is larger gets the note `not enough free disk`,
@@ -70,7 +80,9 @@ location that it downloads to, which can be another disk.
 
 `analyse` saves the builds that run to `~/.sea-oracle/supported.csv`, with the
 device they were found for. [`download`](download.md) offers the builds of
-that list.
+that list. The list is for one version of the program: after an update of
+`sea-oracle`, run `analyse` again, because the new version can have other
+models and builds.
 
 The rules that decide how a build fits are in
 [section 12 of `models.md`](../models.md#12-running-a-model-that-is-larger-than-memory).

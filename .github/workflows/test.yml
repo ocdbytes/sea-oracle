@@ -1,8 +1,11 @@
 name: Test
 
 # Runs the checks of AGENTS.md on Linux and on macOS, then installs the
-# program from source and runs it once. The release workflow calls this
-# workflow before it builds.
+# program from source and runs it once. Two more jobs check the code with
+# the oldest supported Rust and the dependencies for advisories. The release
+# workflow calls this workflow before it builds.
+#
+# An action is pinned to a commit, with its version in a comment.
 on:
   push:
     branches: [main, master]
@@ -20,7 +23,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The runner has the stable Rust toolchain. clippy and rustfmt are
       # added in case its image lacks one of them.
@@ -41,6 +44,10 @@ jobs:
       - name: Check the scripts
         run: sh -n install.sh && sh -n tools/package.sh
 
+      - name: Lint the scripts
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh tools/package.sh
+
       # This runs the detection of memory and disk on the runner, which no
       # unit test does.
       - name: Install from source and run the program
@@ -48,3 +55,27 @@ jobs:
           SEA_ORACLE_BIN_DIR="$RUNNER_TEMP/bin" ./install.sh --source
           "$RUNNER_TEMP/bin/sea-oracle" --version
           SEA_ORACLE_HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/bin/sea-oracle" analyse
+
+  # Checks the code with the `rust-version` of Cargo.toml.
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check with the rust-version of Cargo.toml
+        run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --workspace --all-targets --locked
+
+  # Fails when a package of Cargo.lock has a RustSec advisory that deny.toml
+  # does not ignore.
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the dependencies for advisories
+        run: |
+          cargo install --locked cargo-deny@0.22.3
+          cargo deny check advisories

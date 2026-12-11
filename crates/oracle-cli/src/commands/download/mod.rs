@@ -12,7 +12,7 @@
 //! a record of the files into the location, which `verify` and `update`
 //! read.
 
-mod screen;
+pub(super) mod screen;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -22,21 +22,22 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use oracle_core::Gib;
 use oracle_core::catalogue::Catalogue;
-use oracle_core::download::{self, Candidate, Outcome, Preset, Progress, Token, Transfer, UseCase};
-use oracle_core::fit::Fit;
+use oracle_core::download::{
+    self, Candidate, Obstacle, Outcome, Preset, Progress, Token, Transfer, UseCase,
+};
 use oracle_core::hardware::{self, Hardware};
-use oracle_core::installed::Installed;
+use oracle_core::installed::{self, Installed};
 use oracle_core::mirror::{self, Mirror};
 use oracle_core::popularity;
 use oracle_core::store::{Device, SavedList, StoreError};
 
 use super::progress::Meter;
-use super::{Result, live, plural};
+use super::{RAW, Result, failed_files, live, plural, restore_terminal, terminal_is, with_causes};
 use crate::paths;
 use crate::style::{Painter, Style};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     /// The essential models of the saved list
     #[arg(long, group = "preset")]
     essential: bool,
@@ -143,12 +144,32 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    fn remaining(&self) -> u64 {
+    /// Returns the files that are not on disk yet.
+    fn missing(&self) -> impl Iterator<Item = &Transfer> {
         self.transfers
             .iter()
             .filter(|transfer| !transfer.is_present())
-            .map(Transfer::bytes)
+    }
+
+    fn remaining(&self) -> u64 {
+        self.missing().map(Transfer::bytes).sum()
+    }
+
+    /// Returns the bytes that the download still writes into `root` for the
+    /// build: the files that are not on disk, less the partial data and the
+    /// data of a torrent that an earlier run left.
+    fn to_write(&self, root: &Path) -> u64 {
+        let staging = self.staging(root);
+        self.transfers
+            .iter()
+            .map(|transfer| download::bytes_to_write(transfer, &staging))
             .sum()
+    }
+
+    /// Returns true when the torrent index is asked about the repo of the
+    /// build: the repo allows a torrent, and a large file is to fetch.
+    fn asks_index(&self) -> bool {
+        self.candidate.model().allows_torrent() && !self.large().is_empty()
     }
 
     /// Returns the files that a torrent may deliver: the large files that
@@ -160,17 +181,13 @@ impl Job<'_> {
             .collect()
     }
 
-    /// Returns the folder in `root` where the data of the torrent of the
-    /// build is kept until its files are complete.
-    fn staging(&self, root: &Path) -> Option<PathBuf> {
-        let mirror = self.mirror.as_ref()?;
-        Some(root.join(TORRENT_FOLDER).join(mirror.infohash()))
+    /// Returns the folder in `root` where the data of a torrent of the repo
+    /// of the build is kept until its files are complete.
+    fn staging(&self, root: &Path) -> PathBuf {
+        // The id of a model of the catalogue is a safe path.
+        download::staging(root, self.candidate.model().id()).unwrap_or_default()
     }
 }
-
-/// The folder of a download location that holds the data of torrents that
-/// are not complete.
-const TORRENT_FOLDER: &str = ".torrents";
 
 /// What the live screen says about a download that the user stops.
 const STOP_HINT: &str = "Run the same command again to continue a download that was stopped.";
@@ -182,9 +199,7 @@ const STOP_HINT: &str = "Run the same command again to continue a download that 
 /// without a seeder is not used, because it cannot deliver data. A request
 /// that fails leaves a job without a torrent.
 fn find_mirrors(jobs: &mut [Job<'_>]) {
-    let asked: Vec<usize> = (0..jobs.len())
-        .filter(|&i| jobs[i].candidate.model().allows_torrent() && !jobs[i].large().is_empty())
-        .collect();
+    let asked: Vec<usize> = (0..jobs.len()).filter(|&i| jobs[i].asks_index()).collect();
     let mut repos: Vec<&str> = asked
         .iter()
         .map(|&i| jobs[i].candidate.model().id())
@@ -227,23 +242,57 @@ fn jobs<'a>(
         .collect()
 }
 
-/// Returns the number of files that `jobs` still fetch and that are larger
-/// than `limit`, the largest file that the file system of the location
-/// can hold.
-fn too_large(jobs: &[Job<'_>], limit: Option<u64>) -> usize {
-    let Some(limit) = limit else {
-        return 0;
-    };
-    jobs.iter()
-        .flat_map(|job| &job.transfers)
-        .filter(|transfer| !transfer.is_present() && transfer.bytes() > limit)
-        .count()
+/// Says why a location cannot take the files of a command.
+fn obstacle_text(obstacle: Obstacle) -> String {
+    match obstacle {
+        Obstacle::TooLittleSpace { needed } => format!(
+            "The location has too little free space for {}.",
+            gib(needed)
+        ),
+        Obstacle::FilesTooLarge { count } => format!(
+            "The location is on a FAT file system, which cannot hold a file of 4 GiB or more \
+             ({} of that size to fetch).",
+            plural(count, "file")
+        ),
+        _ => "The location cannot take the files.".to_owned(),
+    }
 }
 
-/// Returns the short text for how a build fits, as the selection screen
-/// shows it.
-pub(super) fn fit_text(fit: Fit) -> &'static str {
-    screen::status(Some(fit)).1
+/// Checks that the location `root` can take the files that a command is
+/// about to fetch, for `download` and `update`.
+///
+/// `sizes` holds the bytes of each file to fetch, `needed` the space that
+/// they take while they are fetched, and `free` the free space of the
+/// location. A dry run prints what is wrong and goes on.
+///
+/// # Errors
+///
+/// Returns an error, which ends with `advice`, when the files need more
+/// than the free space, or one of them is larger than the largest file of
+/// the file system of the location.
+pub(super) fn check_destination(
+    root: &Path,
+    sizes: &[u64],
+    needed: u64,
+    free: Option<Gib>,
+    advice: &str,
+    dry_run: bool,
+    paint: Painter,
+) -> Result<()> {
+    let limit = hardware::mount_of(root).and_then(|mount| mount.file_limit());
+    let problems: Vec<String> = download::obstacles(sizes, needed, free, limit)
+        .into_iter()
+        .map(obstacle_text)
+        .collect();
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let text = problems.join(" ");
+    if !dry_run {
+        return Err(format!("{text}{advice}").into());
+    }
+    outln!("{}", paint.paint(Style::RED, text));
+    Ok(())
 }
 
 /// Formats a number of bytes as GiB with one decimal.
@@ -277,7 +326,7 @@ fn ago(age: Duration) -> String {
 /// were chosen for and the location.
 fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>, paint: Painter) {
     let total: u64 = jobs.iter().map(|job| job.candidate.bytes()).sum();
-    let remaining: u64 = jobs.iter().map(Job::remaining).sum();
+    let remaining: u64 = jobs.iter().map(|job| job.to_write(root)).sum();
     let label = |text: &str| paint.paint(Style::DIM, format!("{text:<9} "));
     outln!(
         "{}{}",
@@ -331,20 +380,66 @@ fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>,
                 download::page(model.id())
             );
         }
-        if let Some(mirror) = &job.mirror {
-            // A copy of the repo under another owner is named, so that the
-            // plan shows which torrent is used.
-            let copy = if mirror.listed_as() == mirror.repo() {
-                String::new()
-            } else {
-                format!(" of the copy {}", mirror.listed_as())
-            };
-            let text = format!(
-                "by torrent{copy}, {}",
-                plural(mirror.seeders() as usize, "seeder")
-            );
-            outln!("      {:>10}   {}", "", paint.paint(Style::CYAN, text));
-        }
+    }
+    outln!();
+}
+
+/// Says, before the torrent index is asked, what it and the peers learn.
+///
+/// Prints nothing when no build of `jobs` asks the index.
+fn print_torrent_notice(jobs: &[Job<'_>], upload: bool, dry_run: bool, paint: Painter) {
+    let asking = jobs.iter().filter(|job| job.asks_index()).count();
+    if asking == 0 {
+        return;
+    }
+    let when = if dry_run {
+        "A download asks"
+    } else {
+        "The download now asks"
+    };
+    let upload = if upload {
+        "While a torrent runs, this machine also uploads to the peers; --no-seed turns that \
+         off."
+    } else {
+        "Nothing is uploaded."
+    };
+    let text = format!(
+        "{when} the torrent index {} for torrents of {}, and fetches the large files from \
+         other peers first. The index sees your address and the names of these repos, and \
+         the peers see your address. Hugging Face delivers what a torrent does not. {upload} \
+         --no-torrent uses Hugging Face only.",
+        mirror::INDEX,
+        plural(asking, "build")
+    );
+    outln!("{}", paint.paint(Style::DIM, text));
+}
+
+/// Prints the builds of `jobs` that are fetched by torrent, after the index
+/// was asked.
+fn print_torrents(jobs: &[Job<'_>], paint: Painter) {
+    for job in jobs {
+        let Some(mirror) = &job.mirror else {
+            continue;
+        };
+        let copy = if mirror.listed_as() == mirror.repo() {
+            String::new()
+        } else {
+            format!(" of the copy {}", mirror.listed_as())
+        };
+        let text = format!(
+            "by torrent{copy}, {}",
+            plural(mirror.seeders() as usize, "seeder")
+        );
+        outln!(
+            "  {}  {}  {}",
+            job.candidate.model().id(),
+            paint.paint(Style::DIM, job.candidate.build().file()),
+            paint.paint(Style::CYAN, text)
+        );
+    }
+    if jobs.iter().all(|job| job.mirror.is_none()) {
+        let text = "The index lists no torrent with a seeder for these builds.";
+        outln!("{}", paint.paint(Style::DIM, text));
     }
     outln!();
 }
@@ -359,9 +454,10 @@ fn read_secret(prompt: &str) -> io::Result<Option<String>> {
         io::stdin().lock().read_line(&mut line)?;
         return Ok(Some(line));
     }
-    eprint!("{prompt}");
-    io::stderr().flush()?;
+    let mut stderr = io::stderr();
+    write!(stderr, "{prompt}").and_then(|()| stderr.flush())?;
     terminal::enable_raw_mode()?;
+    terminal_is(RAW);
     let mut text = String::new();
     let entered = loop {
         match event::read() {
@@ -371,7 +467,13 @@ fn read_secret(prompt: &str) -> io::Result<Option<String>> {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     break Ok(false);
                 }
-                KeyCode::Char(c) => text.push(c),
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    text.push(c);
+                }
                 KeyCode::Backspace => {
                     text.pop();
                 }
@@ -381,8 +483,8 @@ fn read_secret(prompt: &str) -> io::Result<Option<String>> {
             Err(error) => break Err(error),
         }
     };
-    terminal::disable_raw_mode()?;
-    eprintln!();
+    restore_terminal();
+    writeln!(stderr)?;
     Ok(entered?.then_some(text))
 }
 
@@ -411,9 +513,13 @@ pub(super) fn obtain_token(paint: Painter) -> Result<Token> {
     Ok(token)
 }
 
+/// Asks `question` and returns true when the user answers yes.
+///
+/// # Errors
+///
+/// Returns an error when the answer cannot be read.
 pub(super) fn confirm(question: &str) -> io::Result<bool> {
-    print!("{question} [y/N] ");
-    io::stdout().flush()?;
+    out!("{question} [y/N] ");
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
@@ -461,9 +567,10 @@ fn fetch_from_torrent<'a>(
     meter: &mut Meter,
     paint: Painter,
 ) -> Vec<&'a Transfer> {
-    let (Some(mirror), Some(staging)) = (&job.mirror, job.staging(root)) else {
+    let Some(mirror) = &job.mirror else {
         return Vec::new();
     };
+    let staging = job.staging(root);
     // The id of a model of the catalogue is a safe path.
     let Ok(stored) = download::torrent_file(root, job.candidate.model().id()) else {
         return Vec::new();
@@ -502,7 +609,7 @@ fn fetch_from_torrent<'a>(
         Ok(results) => results,
         Err(error) => {
             meter.finish(0);
-            fallback(error.to_string());
+            fallback(with_causes(&error));
             return Vec::new();
         }
     };
@@ -512,7 +619,7 @@ fn fetch_from_torrent<'a>(
         match result {
             Ok(_) => accepted.push(transfer),
             Err(error) => {
-                let reason = error.to_string();
+                let reason = with_causes(&error);
                 if !reasons.contains(&reason) {
                     reasons.push(reason);
                 }
@@ -531,6 +638,66 @@ fn fetch_from_torrent<'a>(
         fallback(reason);
     }
     accepted
+}
+
+/// Fetches the small files `together` of one build with one `curl`, and
+/// prints what happened to them.
+///
+/// `numbers` holds the number of files that came before them and the number
+/// of all files, for the line that counts them. Returns the numbers of
+/// files that were fetched, were already there and failed.
+///
+/// # Errors
+///
+/// Returns an error when `curl` cannot run.
+fn fetch_small(
+    together: &[&Transfer],
+    token: Option<&Token>,
+    (number, total): (usize, usize),
+    meter: &mut Meter,
+    paint: Painter,
+) -> Result<[usize; 3]> {
+    if together.is_empty() {
+        return Ok([0; 3]);
+    }
+    let bytes: u64 = together.iter().map(|transfer| transfer.bytes()).sum();
+    outln!(
+        "  {} {} small files  {}",
+        paint.paint(
+            Style::DIM,
+            format!("[{}-{}/{total}]", number + 1, number + together.len())
+        ),
+        together.len(),
+        paint.paint(Style::DIM, file_size(bytes))
+    );
+    let results = download::fetch_all(together, token, |progress| {
+        if let Progress::Received(bytes) = progress {
+            meter.received_small(bytes);
+        }
+    })?;
+    let (mut done, mut there, mut done_bytes) = (0, 0, 0);
+    let mut errors = Vec::new();
+    for (transfer, result) in together.iter().zip(results) {
+        match result {
+            Ok(Outcome::AlreadyPresent) => there += 1,
+            Ok(_) => {
+                done += 1;
+                done_bytes += transfer.bytes();
+            }
+            Err(error) => errors.push((file_name(transfer), with_causes(&error))),
+        }
+    }
+    meter.finish(done_bytes);
+    let mut text = format!("{done} downloaded and checked");
+    if there > 0 {
+        text.push_str(&format!(", {there} already there"));
+    }
+    outln!("  {}", paint.paint(Style::GREEN, text));
+    let failed = errors.len();
+    for line in failure_lines(errors) {
+        outln!("  {} {line}", paint.paint(Style::RED, "failed:"));
+    }
+    Ok([done, there, failed])
 }
 
 /// Downloads the files of `jobs` into `root`.
@@ -573,54 +740,13 @@ fn execute(
         outln!("{}", paint.paint(Style::BOLD, model));
 
         // One small file is fetched like every other file.
-        let small: Vec<&Transfer> = job
-            .transfers
-            .iter()
-            .filter(|transfer| transfer.bytes() < download::SMALL_FILE)
-            .collect();
-        let together = if small.len() > 1 { small } else { Vec::new() };
-        if !together.is_empty() {
-            let bytes: u64 = together.iter().map(|transfer| transfer.bytes()).sum();
-            outln!(
-                "  {} {} small files  {}",
-                paint.paint(
-                    Style::DIM,
-                    format!("[{}-{}/{total}]", number + 1, number + together.len())
-                ),
-                together.len(),
-                paint.paint(Style::DIM, file_size(bytes))
-            );
-            number += together.len();
-            let results = download::fetch_all(&together, token, |progress| {
-                if let Progress::Received(bytes) = progress {
-                    meter.received_small(bytes);
-                }
-            })?;
-            let (mut done, mut there, mut done_bytes) = (0, 0, 0);
-            let mut errors = Vec::new();
-            for (transfer, result) in together.iter().zip(results) {
-                match result {
-                    Ok(Outcome::AlreadyPresent) => there += 1,
-                    Ok(_) => {
-                        done += 1;
-                        done_bytes += transfer.bytes();
-                    }
-                    Err(error) => errors.push((file_name(transfer), error.to_string())),
-                }
-            }
-            meter.finish(done_bytes);
-            let mut text = format!("{done} downloaded and checked");
-            if there > 0 {
-                text.push_str(&format!(", {there} already there"));
-            }
-            outln!("  {}", paint.paint(Style::GREEN, text));
-            failed += errors.len();
-            for line in failure_lines(errors) {
-                outln!("  {} {line}", paint.paint(Style::RED, "failed:"));
-            }
-            fetched += done;
-            present += there;
-        }
+        let together = download::small(&job.transfers);
+        let [done, there, refused] =
+            fetch_small(&together, token, (number, total), &mut meter, paint)?;
+        number += together.len();
+        fetched += done;
+        present += there;
+        failed += refused;
 
         let by_torrent = fetch_from_torrent(job, root, upload, &mut meter, paint);
         number += by_torrent.len();
@@ -659,7 +785,8 @@ fn execute(
                 Err(error) => {
                     meter.finish(0);
                     failed += 1;
-                    outln!("  {} {error}", paint.paint(Style::RED, "failed:"));
+                    let reason = with_causes(&error);
+                    outln!("  {} {reason}", paint.paint(Style::RED, "failed:"));
                 }
             }
         }
@@ -667,11 +794,8 @@ fn execute(
         installed.save(root)?;
         // Data of the torrent that is left when every file is there was
         // fetched again from Hugging Face, and is of no use any more.
-        if let Some(staging) = job.staging(root)
-            && job.transfers.iter().all(Transfer::is_present)
-        {
-            let _ = std::fs::remove_dir_all(staging);
-            let _ = std::fs::remove_dir(root.join(TORRENT_FOLDER));
+        if job.transfers.iter().all(Transfer::is_present) {
+            download::remove_staging(root, &job.staging(root));
         }
     }
     outln!("\n{fetched} downloaded and checked, {present} already there, {failed} failed.");
@@ -681,18 +805,126 @@ fn execute(
         outln!("{}", paint.paint(Style::DIM, text));
     }
     if failed > 0 {
-        let hint = if token.is_none() {
-            " A gated repo needs --with-hf-token."
-        } else {
-            ""
-        };
-        return Err(format!(
-            "{failed} of {total} files failed.{hint} Each failed line above gives the reason. \
-             Run the command again when it is fixed."
-        )
-        .into());
+        return Err(failed_files(failed, total, token.is_some(), ""));
     }
     Ok(())
+}
+
+/// Reads the list that `analyse` saved in `home`, and checks that it was
+/// made for this device.
+///
+/// The list holds the builds that one device runs. On another device the
+/// same builds may not run, so the command stops, unless `any_device` is
+/// set: a warning is then printed. A device that cannot be detected gets a
+/// warning too.
+///
+/// # Errors
+///
+/// Returns an error when the list is missing or cannot be read, or was made
+/// for another device and `any_device` is not set.
+fn load_saved_list(home: &Path, any_device: bool, paint: Painter) -> Result<SavedList> {
+    let saved = SavedList::load(&paths::saved_list(home)).map_err(
+        |error| -> Box<dyn std::error::Error> {
+            match error {
+                StoreError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                    "no saved list was found; run `sea-oracle analyse` first".into()
+                }
+                StoreError::Outdated | StoreError::Device { .. } => {
+                    "the saved list is from another version of sea-oracle; \
+                     run `sea-oracle analyse` again"
+                        .into()
+                }
+                other => other.into(),
+            }
+        },
+    )?;
+    let warn = |text: String| outln!("{}\n", paint.paint(Style::YELLOW, text));
+    match Hardware::detect().build() {
+        Ok(here) => {
+            if let Some(devices) = device_mismatch(saved.device(), &here) {
+                if !any_device {
+                    return Err(format!(
+                        "the saved list was made for another device\n{devices}\n\
+                         Run `sea-oracle analyse` to make the list for this device, or pass \
+                         --any-device to download for the other one."
+                    )
+                    .into());
+                }
+                warn(format!(
+                    "The saved list was made for another device.\n{devices}"
+                ));
+            }
+        }
+        Err(_) => warn(
+            "This device could not be detected, so the saved list was not checked against it."
+                .to_owned(),
+        ),
+    }
+    Ok(saved)
+}
+
+/// Says that repos of `jobs` are gated, and how to get access to them.
+///
+/// `with_token` says whether the token of the user is sent.
+fn print_gated_notice(jobs: &[Job<'_>], with_token: bool, paint: Painter) {
+    let mut gated: Vec<&str> = jobs
+        .iter()
+        .map(|job| job.candidate.model())
+        .filter(|model| model.is_gated())
+        .map(|model| model.id())
+        .collect();
+    gated.sort_unstable();
+    gated.dedup();
+    let (repos, link) = match gated.len() {
+        0 => return,
+        1 => (
+            "1 of these repos is gated".to_owned(),
+            "the link under its name",
+        ),
+        count => (
+            format!("{count} of these repos are gated"),
+            "the links under their names",
+        ),
+    };
+    let text = if with_token {
+        format!("{repos}. Your account needs access to download: request it at {link}.")
+    } else {
+        format!("{repos}. Request access at {link}, then pass --with-hf-token.")
+    };
+    outln!("{}", paint.paint(Style::YELLOW, text));
+}
+
+/// Returns the catalogue for the selection screen, with the current likes
+/// from Hugging Face, and how long ago these were read.
+///
+/// A model that Hugging Face gives no answer for keeps the numbers of the
+/// catalogue.
+///
+/// # Errors
+///
+/// Returns an error when the screen cannot open: the input or the output is
+/// not a terminal, or the terminal is a dumb one.
+fn catalogue_for_the_screen(home: &Path, paint: Painter) -> Result<(Catalogue, Option<String>)> {
+    let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+    if dumb || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("the selection screen needs a terminal; \
+                    pass --essential, --supported or --all"
+            .into());
+    }
+    let catalogue = Catalogue::load()?;
+    let on_fetch = || {
+        let text = "Reading the current likes from Hugging Face ...";
+        outln!("{}", paint.paint(Style::DIM, text));
+    };
+    Ok(
+        match popularity::current(&catalogue, &paths::likes(home), on_fetch) {
+            Some(live) => {
+                let age = ago(live.age());
+                (catalogue.with_popularity(&live), Some(age))
+            }
+            None => (catalogue, None),
+        },
+    )
 }
 
 /// Runs the command.
@@ -702,69 +934,19 @@ fn execute(
 /// Returns an error for a missing saved list, a list made for another
 /// device, a download location without enough space, a refused token or a
 /// failed file.
-pub fn run(args: &Args, paint: Painter) -> Result<()> {
+pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     let home = paths::oracle_home(paths::env)
         .ok_or("no home folder is known; set SEA_ORACLE_HOME to a folder")?;
     let mut location = paths::display(&args.location.path()?, paths::env);
-    let list_path = paths::saved_list(&home);
-    let saved = SavedList::load(&list_path).map_err(|error| -> Box<dyn std::error::Error> {
-        match error {
-            StoreError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound => {
-                "no saved list was found; run `sea-oracle analyse` first".into()
-            }
-            StoreError::Outdated | StoreError::Device { .. } => {
-                "the saved list is from another version of sea-oracle; run `sea-oracle analyse` again"
-                    .into()
-            }
-            other => other.into(),
-        }
-    })?;
+    let saved = load_saved_list(&home, args.any_device, paint)?;
 
-    // The list holds the builds that one device runs. On another device the
-    // same builds may not run, so the download stops unless the user asks.
-    match Hardware::detect().build() {
-        Ok(here) => {
-            if let Some(devices) = device_mismatch(saved.device(), &here) {
-                if !args.any_device {
-                    return Err(format!(
-                        "the saved list was made for another device\n{devices}\n\
-                         Run `sea-oracle analyse` to make the list for this device, or pass \
-                         --any-device to download for the other one."
-                    )
-                    .into());
-                }
-                let text = format!("The saved list was made for another device.\n{devices}");
-                outln!("{}\n", paint.paint(Style::YELLOW, text));
-            }
-        }
-        Err(_) => {
-            let text = "This device could not be detected, so the saved list was not checked \
-                        against it.";
-            outln!("{}\n", paint.paint(Style::YELLOW, text));
-        }
-    }
-
-    let mut catalogue = Catalogue::load()?;
     let preset = args.preset();
     // Only the selection screen shows likes and credibility, so the current
-    // numbers are read only when it opens. A model that Hugging Face gives no
-    // answer for keeps the numbers of the catalogue.
-    let mut fetched = None;
-    if preset.is_none() {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err("the selection screen needs a terminal; \
-                        pass --essential, --supported or --all"
-                .into());
-        }
-        let on_fetch = || {
-            let text = "Reading the current likes from Hugging Face ...";
-            outln!("{}", paint.paint(Style::DIM, text));
-        };
-        if let Some(live) = popularity::current(&catalogue, &paths::likes(&home), on_fetch) {
-            fetched = Some(ago(live.age()));
-            catalogue = catalogue.with_popularity(&live);
-        }
-    }
+    // numbers are read only when it opens.
+    let (catalogue, fetched) = match preset {
+        Some(_) => (Catalogue::load()?, None),
+        None => catalogue_for_the_screen(&home, paint)?,
+    };
     let candidates = download::candidates(&catalogue, &saved);
     let free = |location: &str| hardware::free_disk(&paths::expand(location, paths::env));
 
@@ -792,79 +974,35 @@ pub fn run(args: &Args, paint: Painter) -> Result<()> {
     };
 
     let root: PathBuf = paths::expand(&location, paths::env);
-    let mut installed = Installed::load(&root)?;
-    let mut jobs = jobs(&candidates, &selected, &root, &installed)?;
+    let jobs = jobs(&candidates, &selected, &root, &Installed::load(&root)?)?;
     if jobs.is_empty() {
         outln!("No build matches. Nothing was downloaded.");
         return Ok(());
     }
-    if !args.no_torrent {
-        find_mirrors(&mut jobs);
-    }
     let free_space = hardware::free_disk(&root);
     print_plan(&jobs, saved.device(), &root, free_space, paint);
-    if jobs.iter().any(|job| job.mirror.is_some()) {
-        let upload = if args.no_seed {
-            "Nothing is uploaded."
-        } else {
-            "While a torrent runs, this machine also uploads to them; --no-seed turns that off."
-        };
-        let text = format!(
-            "A build marked `by torrent` is fetched from other peers first, and from Hugging \
-             Face when the torrent does not hold its files or delivers no data. Peers and \
-             the torrent index see your address. {upload} --no-torrent uses Hugging Face \
-             only."
-        );
-        outln!("{}", paint.paint(Style::DIM, text));
+    // The index is asked only after this notice and the question. A dry run does not ask it.
+    if !args.no_torrent {
+        print_torrent_notice(&jobs, !args.no_seed, args.dry_run, paint);
     }
 
-    let remaining: u64 = jobs.iter().map(Job::remaining).sum();
-    let mut problems = Vec::new();
-    if free_space.is_some_and(|free| Gib::from_bytes(remaining as f64) > free) {
-        problems.push(format!(
-            "The location has too little free space for {}.",
-            gib(remaining)
-        ));
-    }
-    let limit = hardware::mount_of(&root).and_then(|mount| mount.file_limit());
-    let too_large = too_large(&jobs, limit);
-    if too_large > 0 {
-        problems.push(format!(
-            "The location is on a FAT file system, which cannot hold a file of 4 GiB or more \
-             ({} of that size to fetch).",
-            plural(too_large, "file")
-        ));
-    }
-    if !problems.is_empty() {
-        let text = problems.join(" ");
-        if !args.dry_run {
-            return Err(format!("{text} Choose another one with --dir or --disk.").into());
-        }
-        outln!("{}", paint.paint(Style::RED, text));
-    }
-    let gated = jobs
+    let to_fetch: Vec<u64> = jobs
         .iter()
-        .filter(|job| job.candidate.model().is_gated())
-        .count();
-    if gated > 0 {
-        let (repos, link) = if gated == 1 {
-            (
-                "1 of these repos is gated".to_owned(),
-                "the link under its name",
-            )
-        } else {
-            (
-                format!("{gated} of these repos are gated"),
-                "the links under their names",
-            )
-        };
-        let text = if args.with_hf_token {
-            format!("{repos}. Your account needs access to download: request it at {link}.")
-        } else {
-            format!("{repos}. Request access at {link}, then pass --with-hf-token.")
-        };
-        outln!("{}", paint.paint(Style::YELLOW, text));
-    }
+        .flat_map(Job::missing)
+        .map(Transfer::bytes)
+        .collect();
+    let needed = jobs.iter().map(|job| job.to_write(&root)).sum();
+    let advice = " Choose another one with --dir or --disk.";
+    check_destination(
+        &root,
+        &to_fetch,
+        needed,
+        free_space,
+        advice,
+        args.dry_run,
+        paint,
+    )?;
+    print_gated_notice(&jobs, args.with_hf_token, paint);
     if args.dry_run {
         outln!("Dry run: nothing was downloaded.");
         return Ok(());
@@ -878,24 +1016,52 @@ pub fn run(args: &Args, paint: Painter) -> Result<()> {
             return Ok(());
         }
     }
+    fetch(args, jobs, &root, saved.device(), paint)
+}
+
+/// Fetches the builds of `jobs` into `root`, after the user agreed to the
+/// plan: asks for the token, locks the location, asks the torrent index and
+/// downloads the files.
+///
+/// # Errors
+///
+/// Returns an error when `curl` is too old, the token is refused, another
+/// command writes to the location, or a file failed.
+fn fetch(
+    args: &Args,
+    mut jobs: Vec<Job<'_>>,
+    root: &Path,
+    device: &Device,
+    paint: Painter,
+) -> Result<()> {
+    download::check_curl()?;
     let token = args
         .with_hf_token
         .then(|| obtain_token(paint))
         .transpose()?;
+    // The record is read again under the lock: another command may have changed it.
+    let _lock = installed::lock(root)?;
+    let mut installed = Installed::load(root)?;
+    if !args.no_torrent && jobs.iter().any(Job::asks_index) {
+        let text = "Asking the torrent index ...";
+        outln!("{}", paint.paint(Style::DIM, text));
+        find_mirrors(&mut jobs);
+        print_torrents(&jobs, paint);
+    }
     // On a terminal, a screen shows the progress until the last file.
     let screen = if args.plain {
         None
     } else {
         let info = vec![
-            format!("for {}", device_summary(saved.device())),
-            format!("Location  {}", paths::display(&root, paths::env)),
+            format!("for {}", device_summary(device)),
+            format!("Location  {}", paths::display(root, paths::env)),
         ];
         live::start("sea-oracle download", info, STOP_HINT, paint)
     };
     let result = execute(
         &jobs,
         token.as_ref(),
-        &root,
+        root,
         &mut installed,
         !args.no_seed,
         paint,
@@ -1012,10 +1178,8 @@ mod tests {
         assert_eq!(found[0].transfers.len(), 2);
         assert_eq!(remaining, 7);
         // The root is removed, so both files are still to fetch.
-        assert_eq!(too_large(&found, None), 0);
-        assert_eq!(too_large(&found, Some(7)), 0);
-        assert_eq!(too_large(&found, Some(6)), 1);
-        assert_eq!(too_large(&found, Some(4)), 2);
+        let sizes: Vec<u64> = found[0].missing().map(Transfer::bytes).collect();
+        assert_eq!(sizes, [5, 7]);
         assert!(
             jobs(&candidates, &[false], &root, &none)
                 .unwrap()
@@ -1025,6 +1189,19 @@ mod tests {
         assert_eq!(file_size(1609), "2 KiB");
         assert_eq!(file_size(5 * 1024 * 1024 / 2), "2.5 MiB");
         assert_eq!(file_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+    }
+
+    #[test]
+    fn an_obstacle_of_a_location_is_said_in_one_sentence() {
+        assert_eq!(
+            obstacle_text(Obstacle::TooLittleSpace { needed: 8 << 30 }),
+            "The location has too little free space for 8.0 GiB."
+        );
+        assert_eq!(
+            obstacle_text(Obstacle::FilesTooLarge { count: 1 }),
+            "The location is on a FAT file system, which cannot hold a file of 4 GiB or more \
+             (1 file of that size to fetch)."
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! file starts with comment lines that describe the device, followed by CSV:
 //!
 //! ```text
-//! # sea-oracle saved list, version 2
+//! # sea-oracle saved list, version 2, sea-oracle 0.0.3
 //! # device: Apple M4 Pro
 //! # os: macos
 //! # arch: aarch64
@@ -38,7 +38,12 @@ use crate::fit::{Assessment, Fit};
 use crate::hardware::Hardware;
 
 const FILE: &str = "supported.csv";
-const VERSION: &str = "# sea-oracle saved list, version 2";
+/// The first line of the file. A list of another version of the program,
+/// which can have another catalogue, is not read.
+const VERSION: &str = concat!(
+    "# sea-oracle saved list, version 2, sea-oracle ",
+    env!("CARGO_PKG_VERSION")
+);
 const COLUMNS: [&str; 6] = [
     "list",
     "model",
@@ -392,7 +397,7 @@ impl SavedList {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).map_err(io(folder))?;
         }
-        std::fs::write(path, self.to_csv()).map_err(io(path))
+        crate::write_atomic(path, self.to_csv().as_bytes()).map_err(io(path))
     }
 
     /// Reads the list from `path`.
@@ -469,7 +474,16 @@ mod tests {
     fn the_text_is_parsed_back_to_the_same_list() {
         let list = list();
         let text = list.to_csv();
-        assert!(text.starts_with("# sea-oracle saved list, version 2\n# device: Test CPU\n"));
+        let first = format!(
+            "# sea-oracle saved list, version 2, sea-oracle {}\n# device: Test CPU\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(text.starts_with(&first));
+        let other = text.replacen(env!("CARGO_PKG_VERSION"), "0.0.0", 1);
+        assert!(matches!(
+            SavedList::parse(&other),
+            Err(StoreError::Outdated)
+        ));
         assert!(text.contains("# ram_gib: 32.000\n# vram_gib: 24.000\n# shared_memory: no\n"));
         assert!(
             text.contains("# reserve_gib: 6.000\n# gpu_reserve_gib: 1.000\n# context_gib: 2.000\n")

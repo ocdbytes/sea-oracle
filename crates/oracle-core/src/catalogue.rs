@@ -13,6 +13,7 @@
 //!
 //! `models.md` sections 11 and 12 specify the columns.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
@@ -138,6 +139,38 @@ impl fmt::Display for UnknownValueError {
 
 impl Error for UnknownValueError {}
 
+/// Returns the value of `all` whose name is `text`.
+///
+/// The names of a column are written once, in the `name` function of its
+/// type, and its `FromStr` reads them through this function.
+///
+/// # Errors
+///
+/// Returns an error when no value has that name.
+pub(crate) fn named<T: Copy, const N: usize>(
+    all: [T; N],
+    name: fn(T) -> &'static str,
+    text: &str,
+) -> Result<T, UnknownValueError> {
+    all.into_iter()
+        .find(|value| name(*value) == text)
+        .ok_or_else(|| UnknownValueError::new(text))
+}
+
+/// Reads a flag column: `yes` is true, and `no` or an empty field is false.
+///
+/// # Errors
+///
+/// Returns an error when the file has no such column or the field holds
+/// another text.
+fn flag(row: &csv::Record, column: &str) -> Result<bool, CatalogueError> {
+    match row.text(column)? {
+        "yes" => Ok(true),
+        "no" | "" => Ok(false),
+        other => Err(row.invalid(column, UnknownValueError::new(other))),
+    }
+}
+
 /// A way to run a build that does not fit in GPU memory as a whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -152,22 +185,38 @@ pub enum Method {
     SsdStreaming,
 }
 
+impl Method {
+    /// Every method.
+    const ALL: [Self; 4] = [
+        Self::TableOnDisk,
+        Self::ExpertsInRam,
+        Self::LayersInRam,
+        Self::SsdStreaming,
+    ];
+
+    /// Returns the name of the method, as written in the `methods` column
+    /// of `data/support.csv`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::TableOnDisk => "table-on-disk",
+            Self::ExpertsInRam => "experts-in-ram",
+            Self::LayersInRam => "layers-in-ram",
+            Self::SsdStreaming => "ssd-streaming",
+        }
+    }
+}
+
 impl FromStr for Method {
     type Err = UnknownValueError;
 
-    /// Parses a method name as written in the `methods` column of `data/engines.csv`.
+    /// Parses a method name as written in the `methods` column of
+    /// `data/support.csv`.
     ///
     /// # Errors
     ///
     /// Returns an error when the name is not one of the four method names.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "table-on-disk" => Ok(Self::TableOnDisk),
-            "experts-in-ram" => Ok(Self::ExpertsInRam),
-            "layers-in-ram" => Ok(Self::LayersInRam),
-            "ssd-streaming" => Ok(Self::SsdStreaming),
-            _ => Err(UnknownValueError::new(text)),
-        }
+        named(Self::ALL, Self::name, text)
     }
 }
 
@@ -187,6 +236,9 @@ pub enum Credibility {
 }
 
 impl Credibility {
+    /// Every tier, from most to least credible.
+    const ALL: [Self; 3] = [Self::High, Self::Medium, Self::Low];
+
     /// Returns the tier of a repo with `likes` likes and `downloads`
     /// all-time downloads.
     #[must_use]
@@ -219,12 +271,7 @@ impl FromStr for Credibility {
     ///
     /// Returns an error when the name is not `high`, `medium` or `low`.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "high" => Ok(Self::High),
-            "medium" => Ok(Self::Medium),
-            "low" => Ok(Self::Low),
-            _ => Err(UnknownValueError::new(text)),
-        }
+        named(Self::ALL, Self::name, text)
     }
 }
 
@@ -241,6 +288,9 @@ pub enum Category {
 }
 
 impl Category {
+    /// Every category.
+    const ALL: [Self; 3] = [Self::SecurityTuned, Self::Uncensored, Self::Stock];
+
     /// Returns the name of the category, as written in the `category` column.
     pub fn name(self) -> &'static str {
         match self {
@@ -260,12 +310,7 @@ impl FromStr for Category {
     ///
     /// Returns an error when the name is not a known category.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "security-tuned" => Ok(Self::SecurityTuned),
-            "uncensored" => Ok(Self::Uncensored),
-            "stock" => Ok(Self::Stock),
-            _ => Err(UnknownValueError::new(text)),
-        }
+        named(Self::ALL, Self::name, text)
     }
 }
 
@@ -311,6 +356,9 @@ pub enum Format {
 }
 
 impl Format {
+    /// Every format.
+    const ALL: [Self; 4] = [Self::Gguf, Self::Exl3, Self::Safetensors, Self::Other];
+
     /// Returns the name of the format, as written in `data/builds.csv`.
     pub fn name(self) -> &'static str {
         match self {
@@ -331,13 +379,7 @@ impl FromStr for Format {
     ///
     /// Returns an error when the name is not a known format.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "gguf" => Ok(Self::Gguf),
-            "exl3" => Ok(Self::Exl3),
-            "safetensors" => Ok(Self::Safetensors),
-            "other" => Ok(Self::Other),
-            _ => Err(UnknownValueError::new(text)),
-        }
+        named(Self::ALL, Self::name, text)
     }
 }
 
@@ -619,22 +661,30 @@ impl Catalogue {
     ///
     /// Returns an error when the text is malformed or a size cannot be parsed.
     pub fn with_files(mut self, files: &str) -> Result<Self, CatalogueError> {
+        // The place of every build, so that a row finds its build without a
+        // search through all models. The first build with a name is kept.
+        let mut places: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
+        for (model_index, model) in self.models.iter().enumerate() {
+            for (build_index, build) in model.builds.iter().enumerate() {
+                places
+                    .entry((model.id.as_str(), build.file.as_str()))
+                    .or_insert((model_index, build_index));
+            }
+        }
+        let mut found = Vec::new();
         for row in &csv::read(FILES_FILE, files)? {
-            let (id, build_file) = (row.text("model")?, row.text("build_file")?);
             let sha256 = row.text("sha256")?;
             let file = File {
                 path: row.text("path")?.to_owned(),
                 bytes: row.parse("bytes")?,
                 sha256: (!sha256.is_empty()).then(|| sha256.to_owned()),
             };
-            let build = self
-                .models
-                .iter_mut()
-                .find(|model| model.id == id)
-                .and_then(|model| model.builds.iter_mut().find(|b| b.file == build_file));
-            if let Some(build) = build {
-                build.files.push(file);
+            if let Some(&place) = places.get(&(row.text("model")?, row.text("build_file")?)) {
+                found.push((place, file));
             }
+        }
+        for ((model, build), file) in found {
+            self.models[model].builds[build].files.push(file);
         }
         Ok(self)
     }
@@ -662,7 +712,8 @@ impl Catalogue {
     /// # Errors
     ///
     /// Returns an error when a text is malformed, a value cannot be parsed,
-    /// a model has no build or a support entry names an unknown engine.
+    /// a model has no build, `one_build_file` names no build of its model or
+    /// a support entry names an unknown engine.
     pub fn from_csv(
         models: &str,
         builds: &str,
@@ -698,28 +749,43 @@ impl Catalogue {
                 // `one_build_file` can carry a folder. A build is named by
                 // its file name alone.
                 let one_build = row.text("one_build_file")?;
-                let one_build = one_build.rsplit('/').next().unwrap_or(one_build);
-                let default_build = builds
-                    .iter()
-                    .position(|build| build.file() == one_build)
-                    .unwrap_or(0);
+                let name = one_build.rsplit('/').next().unwrap_or(one_build);
+                let default_build = match builds.iter().position(|build| build.file() == name) {
+                    Some(index) => index,
+                    // An empty field and `whole repo` name no file.
+                    None if matches!(one_build, "" | "whole repo") => 0,
+                    None => {
+                        let unknown = UnknownValueError::new(one_build);
+                        return Err(row.invalid("one_build_file", unknown));
+                    }
+                };
                 let moe = match row.text("arch")? {
                     "moe" => true,
                     "dense" => false,
                     other => return Err(row.invalid("arch", UnknownValueError::new(other))),
                 };
+                let verified = match row.optional("verified") {
+                    Some("verified") => true,
+                    Some("non-verified") | None => false,
+                    Some(other) => {
+                        return Err(row.invalid("verified", UnknownValueError::new(other)));
+                    }
+                };
                 Ok(Model {
                     id: id.to_owned(),
                     family: row.text("family")?.to_owned(),
                     moe,
-                    essential: row.text("essential")? == "yes",
+                    essential: flag(row, "essential")?,
                     credibility: row.parse("credibility")?,
                     likes: row.parse("likes")?,
                     live: false,
                     data_date: row.optional("data_date").unwrap_or_default().to_owned(),
                     category: row.parse("category")?,
-                    gated: row.text("notes")?.split("; ").any(|note| note == "gated"),
-                    verified: row.optional("verified") == Some("verified"),
+                    gated: row
+                        .text("notes")?
+                        .split(';')
+                        .any(|note| note.trim().eq_ignore_ascii_case("gated")),
+                    verified,
                     license: row.optional("license").unwrap_or_default().to_owned(),
                     revision,
                     default_build,
@@ -765,8 +831,8 @@ impl Catalogue {
                     .split(';')
                     .map(str::to_owned)
                     .collect(),
-                apple: row.text("apple")? == "yes",
-                cpu_only: row.text("cpu_only")? == "yes",
+                apple: flag(row, "apple")?,
+                cpu_only: flag(row, "cpu_only")?,
                 methods,
             });
         }
@@ -885,6 +951,131 @@ mod tests {
         assert_eq!(q4.bytes(), 9000);
         assert_eq!(q4.files()[0].sha256(), Some("aa"));
         assert_eq!(q4.files()[1].sha256(), None);
+    }
+
+    /// Returns `(N, M)` for a path that ends in `-N-of-M.gguf`, each of
+    /// five digits.
+    fn shard(path: &str) -> Option<(u32, u32)> {
+        let (rest, count) = path.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+        let (_, number) = rest.rsplit_once('-')?;
+        if number.len() != 5 || count.len() != 5 {
+            return None;
+        }
+        Some((number.parse().ok()?, count.parse().ok()?))
+    }
+
+    #[test]
+    fn every_split_build_of_the_embedded_catalogue_has_all_its_shards() {
+        let catalogue = Catalogue::load().unwrap();
+        let mut split = 0;
+        for model in catalogue.models() {
+            let builds = model.builds().iter().filter(|b| b.file() != "whole repo");
+            for build in builds {
+                let mut shards: Vec<_> = build
+                    .files()
+                    .iter()
+                    .filter_map(|f| shard(f.path()))
+                    .collect();
+                shards.sort_unstable();
+                let Some(&(_, count)) = shards.first() else {
+                    continue;
+                };
+                let all: Vec<_> = (1..=count).map(|number| (number, count)).collect();
+                assert_eq!(shards, all, "shards of {} {}", model.id(), build.file());
+                split += 1;
+            }
+        }
+        assert!(split > 0);
+    }
+
+    #[test]
+    fn every_default_build_of_the_embedded_catalogue_is_named() {
+        let catalogue = Catalogue::load().unwrap();
+        for row in &csv::read(MODELS_FILE, MODELS_CSV).unwrap() {
+            let id = row.text("model").unwrap();
+            let one_build = row.text("one_build_file").unwrap();
+            let name = one_build.rsplit('/').next().unwrap();
+            let build = catalogue.model(id).unwrap().default_build();
+            assert_eq!(build.file(), name, "default build of {id}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_default_build_is_an_error() {
+        let builds = format!("{BUILDS}a/b,q2.gguf,gguf,5,0,abc\n");
+        let load = |one_build: &str| {
+            let models = format!("{MODELS}a/b,f,moe,,high,5,stock,,{one_build}\n");
+            Catalogue::from_csv(&models, &builds, ENGINES, SUPPORT)
+        };
+        for known in ["q2.gguf", "folder/q2.gguf", "whole repo", ""] {
+            assert_eq!(
+                load(known).unwrap().models()[0].default_build().file(),
+                "q2.gguf"
+            );
+        }
+        for unknown in ["q4.gguf", "folder/q4.gguf", "Whole repo"] {
+            assert!(matches!(
+                load(unknown).unwrap_err(),
+                CatalogueError::InvalidValue { line: 2, column, .. } if column == "one_build_file"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_flag_is_yes_no_or_empty_and_the_gated_note_has_several_spellings() {
+        let builds = format!("{BUILDS}a/b,q2.gguf,gguf,5,0,abc\n");
+        let load = |essential: &str, notes: &str| {
+            let models = format!("{MODELS}a/b,f,moe,{essential},high,5,stock,{notes},\n");
+            Catalogue::from_csv(&models, &builds, ENGINES, SUPPORT)
+        };
+        let essential = |text: &str| load(text, "").map(|c| c.models()[0].is_essential());
+        assert!(essential("yes").unwrap());
+        assert!(!essential("no").unwrap() && !essential("").unwrap());
+        for text in ["Yes", "true", "y", " yes"] {
+            assert!(matches!(
+                essential(text).unwrap_err(),
+                CatalogueError::InvalidValue { line: 2, column, .. } if column == "essential"
+            ));
+        }
+
+        let gated = |notes: &str| load("", notes).unwrap().models()[0].is_gated();
+        for notes in [
+            "gated",
+            "few likes; gated",
+            "few likes;gated",
+            "Gated; new",
+            "a ;GATED ",
+        ] {
+            assert!(gated(notes), "{notes}");
+        }
+        for notes in ["", "not gated", "gated repo", "ungated"] {
+            assert!(!gated(notes), "{notes}");
+        }
+
+        let engines = format!("{ENGINES}x\n");
+        let support = |apple: &str, cpu_only: &str| {
+            let support = format!("{SUPPORT}x,*,gguf,*,{apple},{cpu_only},\n");
+            Catalogue::from_csv(MODELS, BUILDS, &engines, &support)
+        };
+        assert!(support("yes", "no").is_ok() && support("", "").is_ok());
+        assert!(matches!(
+            support("maybe", "no").unwrap_err(),
+            CatalogueError::InvalidValue { column, .. } if column == "apple"
+        ));
+        assert!(matches!(
+            support("yes", "1").unwrap_err(),
+            CatalogueError::InvalidValue { column, .. } if column == "cpu_only"
+        ));
+
+        let models = "model,family,arch,essential,credibility,likes,category,notes,\
+                      one_build_file,verified\n";
+        let verified = |text: &str| {
+            let models = format!("{models}a/b,f,moe,,high,5,stock,,,{text}\n");
+            Catalogue::from_csv(&models, &builds, ENGINES, SUPPORT)
+                .map(|c| c.models()[0].is_verified())
+        };
+        assert!(verified("verified").unwrap() && !verified("non-verified").unwrap());
+        assert!(verified("yes").is_err() && verified("").is_err());
     }
 
     #[test]

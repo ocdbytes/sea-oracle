@@ -26,12 +26,12 @@ use oracle_core::fit::{self, Assessment, Fit};
 use oracle_core::hardware::{Hardware, HardwareError};
 use oracle_core::store::{Device, SavedList};
 
-use super::{Result, plural};
+use super::{Result, plural, with_causes};
 use crate::paths;
 use crate::style::{Painter, Style};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
-pub struct Args {
+pub(crate) struct Args {
     /// System memory in GiB [default: detected]
     #[arg(long, value_name = "GIB")]
     ram: Option<Gib>,
@@ -168,14 +168,16 @@ fn save_list(
     let path = paths::saved_list(&home);
     let list = SavedList::from_assessments(Device::new(hw, context, detected), assessments);
     if let Err(error) = list.save(&path) {
-        let text = format!("The list was not saved: {error}.");
+        let text = format!("The list was not saved: {}.", with_causes(&error));
         outln!("{}", paint.paint(Style::YELLOW, text));
         return;
     }
     let place = if detected { "here" } else { "with this memory" };
+    let count = list.builds().len();
     let saved = format!(
-        "Saved the {} builds that run {place} to {}.",
-        list.builds().len(),
+        "Saved the {} that {} {place} to {}.",
+        plural(count, "build"),
+        if count == 1 { "runs" } else { "run" },
         paths::display(&path, paths::env)
     );
     outln!("{}", paint.paint(Style::DIM, saved));
@@ -222,8 +224,13 @@ fn hardware_lines(hw: &Hardware, context: Gib, overridden: bool, paint: Painter)
             usable(hw.gpu_pool())
         )
     } else if hw.is_cpu_only() {
+        let gpu = if hw.vram() > Gib::ZERO {
+            format!("The {:.1} GiB GPU has no usable memory", hw.vram())
+        } else {
+            "No GPU found".to_owned()
+        };
         format!(
-            "{:.1} GiB RAM, {}. No GPU found: models run on the CPU",
+            "{:.1} GiB RAM, {}. {gpu}: models run on the CPU",
             hw.ram(),
             usable(hw.ram_pool())
         )
@@ -240,8 +247,7 @@ fn hardware_lines(hw: &Hardware, context: Gib, overridden: bool, paint: Painter)
         Some(disk) => format!("{disk:.1} GiB free"),
         None => "free space unknown; pass --free-disk GIB".to_owned(),
     };
-    // A GPU with its own memory has a reserve of its own.
-    let separate_gpu = !hw.is_shared() && !hw.is_cpu_only();
+    let separate_gpu = hw.vram() > Gib::ZERO;
     let reserved = if separate_gpu {
         format!(
             "{:.1} GiB of RAM for the system, {:.1} GiB of GPU memory, {context:.1} GiB for the context",
@@ -383,7 +389,7 @@ fn print_report(
 /// # Errors
 ///
 /// Returns an error for undetectable memory or a malformed catalogue.
-pub fn run(args: &Args, paint: Painter) -> Result<()> {
+pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     let hw = args.hardware()?;
     let catalogue = Catalogue::load()?;
     let context = args.context.unwrap_or(fit::DEFAULT_CONTEXT);
@@ -486,6 +492,37 @@ mod tests {
         assert_eq!(
             detected[3],
             "          Change these with --reserve, --gpu-reserve and --context, each in GiB."
+        );
+    }
+
+    #[test]
+    fn the_memory_line_says_when_the_gpu_has_no_usable_memory() {
+        let lines = |vram: Option<f64>| {
+            let builder = Hardware::builder().ram(Gib::new(32.0));
+            let builder = match vram {
+                Some(vram) => builder.vram(Gib::new(vram)),
+                None => builder,
+            };
+            let hw = builder.build().unwrap();
+            hardware_lines(&hw, fit::DEFAULT_CONTEXT, true, fixtures::plain())
+        };
+        let (weak_gpu, no_gpu) = (lines(Some(0.5)), lines(None));
+        assert_eq!(
+            weak_gpu[1],
+            "Memory    32.0 GiB RAM, 26.0 GiB usable. \
+             The 0.5 GiB GPU has no usable memory: models run on the CPU"
+        );
+        assert_eq!(
+            weak_gpu[2],
+            "Reserved  6.0 GiB of RAM for the system, 1.5 GiB of GPU memory, 2.0 GiB for the context"
+        );
+        assert_eq!(
+            no_gpu[1],
+            "Memory    32.0 GiB RAM, 26.0 GiB usable. No GPU found: models run on the CPU"
+        );
+        assert_eq!(
+            no_gpu[2],
+            "Reserved  6.0 GiB for the system, 2.0 GiB for the context"
         );
     }
 
