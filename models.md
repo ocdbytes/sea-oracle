@@ -924,7 +924,7 @@ environment variable is set. The file starts with comment lines that describe
 the device, followed by CSV:
 
 ```text
-# sea-oracle saved list, version 2, sea-oracle 0.0.3
+# sea-oracle saved list, version 2, sea-oracle 0.0.4
 # device: Apple M4 Pro
 # os: macos
 # arch: aarch64
@@ -1080,6 +1080,23 @@ rows.
   the rows of one would be lost. The system releases the lock when the
   command ends in any way. On a file system without locks, the location is
   used without one. `verify` and `seed` only read and take no lock.
+- **A download that was stopped.** Before it fetches, `download` writes the
+  repo id and the name of each selected build to `download.pending` in the
+  location, and the location to `last-location` in `SEA_ORACLE_HOME`. It
+  removes `download.pending` when no file failed. A run without a preset
+  looks for that file first, in the location of the options and, without
+  `--dir` and `--disk`, in the location of the last download. When it is
+  there, the command names the builds and asks whether to continue. With
+  yes or `--yes`, these builds are the selection and the selection screen
+  does not open. With no, the file is written without a build, so that the
+  download is not offered again. A run with a preset does not look for it:
+  the same preset selects the same builds again. Builds that the catalogue
+  no longer has are left out. A location without the file, as a version
+  before 0.0.4 left it, gives the builds of the record that lack a file on
+  disk. The record is written before a build is fetched, so these are the
+  builds that had started, and not the ones that were selected and had not
+  started. Checked on 2026-12-12 with a download that the released 0.0.3
+  stopped on an exFAT disk image: 0.0.4 offered the build that had started.
 - **Resume.** The data is written to a file ending in `.part`. A file that is
   already complete is skipped, and a partial file is continued. An
   interrupted download can be run again. A partial file that is larger than
@@ -1556,7 +1573,9 @@ arrived. The commit of the torrent is not compared: the SHA-256 decides.
 the repo and not after the torrent. When the index lists another torrent of
 the repo later, that torrent checks the data that is there against its own
 piece hashes and continues it, and no folder of an old torrent is left
-behind. A complete file is then
+behind. A version before 0.0.4 named the folder by the info-hash of the
+torrent. Such a folder is moved to the folder of the repo when it holds a
+file of the build, before the torrent starts. A complete file is then
 treated as a file that `curl` completed: it gets its name only when it has
 the size and the SHA-256 of its transfer (section 13.4). The piece hashes of
 the torrent are not what a file is accepted by, so an index, a peer or a

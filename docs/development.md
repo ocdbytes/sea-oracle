@@ -102,8 +102,8 @@ new version tag from `git ls-remote https://github.com/actions/checkout`.
 pushed. The tag must be the version in `Cargo.toml` with a `v` before it:
 
 ```sh
-git tag v0.0.3
-git push origin v0.0.3
+git tag v0.0.4
+git push origin v0.0.4
 ```
 
 The workflow runs the test workflow, builds the program for the four platforms

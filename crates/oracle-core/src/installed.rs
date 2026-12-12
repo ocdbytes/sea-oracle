@@ -229,6 +229,29 @@ impl Installed {
         builds
     }
 
+    /// Returns the recorded builds of the location `root` that lack a file
+    /// on disk, each as its repo id and its name. `download` records a
+    /// build before it fetches it, so these are the builds of a download
+    /// that was stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DownloadError::UnsafePath`] when a path of the record
+    /// could leave `root`.
+    pub fn incomplete(&self, root: &Path) -> Result<Vec<(String, String)>, DownloadError> {
+        let mut found = Vec::new();
+        for files in self.builds() {
+            let mut missing = false;
+            for file in &files {
+                missing |= !file.transfer(root)?.is_present();
+            }
+            if let (true, Some(first)) = (missing, files.first()) {
+                found.push((first.model().to_owned(), first.build_file().to_owned()));
+            }
+        }
+        Ok(found)
+    }
+
     /// Returns the files of the location `root` that `seed` uploads: the
     /// recorded files that are on disk and that a torrent may deliver
     /// ([`Transfer::is_for_torrent`]), of the repos of `catalogue` that
@@ -612,6 +635,27 @@ mod tests {
             Installed::parse(&text),
             Err(RecordError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn a_recorded_build_that_lacks_a_file_is_incomplete() {
+        let root = fixtures::temp("incomplete");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut installed = Installed::default();
+        let file = |repo: &str, path: &str| Transfer::new(repo, "r", path, 3, None, &root).unwrap();
+        let whole = [file("pub/done", "a.bin"), file("pub/done", "b.bin")];
+        let part = [file("pub/part", "a.bin"), file("pub/part", "b.bin")];
+        for transfer in whole.iter().chain(&part[..1]) {
+            std::fs::create_dir_all(transfer.target().parent().unwrap()).unwrap();
+            std::fs::write(transfer.target(), b"abc").unwrap();
+        }
+        installed.record("pub/done", "whole repo", &whole).unwrap();
+        installed.record("pub/part", "x.gguf", &part).unwrap();
+        let found = installed.incomplete(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(found, [("pub/part".to_owned(), "x.gguf".to_owned())]);
+        assert!(Installed::default().incomplete(&root).unwrap().is_empty());
     }
 
     #[test]
