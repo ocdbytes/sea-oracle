@@ -39,27 +39,22 @@ uploaded, and the lines above.
 | `q` or Ctrl-C | Stop seeding. |
 | `d` | Detach: close the screen and go on seeding. The state is then shown on one line, as with `--plain`, and Ctrl-C stops the command. |
 
-`--plain` shows no screen. There is also none when the output or the input
-is not a terminal, when `TERM` is `dumb`, and in a window of less than 50
-columns or 14 rows. To seed after
-the terminal is closed, start the command in a tool such as `tmux` or with
-`nohup`: detaching only closes the screen, and the command stays in the
-terminal.
+There is no screen with `--plain`, when the output or the input is not a
+terminal, when `TERM` is `dumb`, and in a window of less than 50 columns or
+14 rows. To seed after the terminal is closed, start the command in `tmux`
+or with `nohup`.
 
 ## What is seeded
 
-- Only the large files of a build: those of 32 MiB or more, which have a
-  SHA-256 from Hugging Face.
-- Only repos with the licence Apache-2.0 or MIT, which allow redistribution.
-- Never a gated repo.
+- The large files of a build: those of 32 MiB or more, which have a SHA-256
+  from Hugging Face.
+- Only repos with the licence Apache-2.0 or MIT, and never a gated repo.
 - Only a file that the torrent of its repo holds, with the same path and
-  size, and that passes the check of the torrent. A torrent with a file that
-  does not match is not seeded, and the command says so when it ends.
-- A repo without a torrent file in the location needs a peer online: the
-  index gives a magnet link, so the file list comes from a peer. A torrent
-  whose peers give no file list in 30 seconds is not seeded, and the command
-  says so. A repo with a torrent file is seeded also when no other peer is
-  online.
+  size, and that passes the check of the torrent.
+- A repo without a torrent file in the location needs a peer online, which
+  gives the file list. Without one in 30 seconds, the repo is not seeded.
+
+The command says at its end which torrents were not seeded, and why.
 
 ## Options
 

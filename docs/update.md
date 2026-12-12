@@ -45,42 +45,31 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
 | `not reachable` | The files of the repo could not be listed, for example because the repo was removed. |
 
 The command ends with exit code 1 when a file failed, a build was not
-reachable, or a build is incomplete. It also does so when the location is
-not there, when it cannot take the new files, when Hugging Face refuses the
-token, and when it would have to ask and the input is not a terminal:
-pass `--yes` there.
+reachable or is incomplete, the location is not there or cannot take the new
+files, or the token is refused. Without a terminal, pass `--yes`.
 
 ## How an update behaves
 
-- A new file is fetched next to the old one. It takes the place of the old
-  file only when it has the size and the hash that Hugging Face publishes:
-  the SHA-256, or the Git blob id for a small file without one. The old file
-  is not kept.
-- An update that is interrupted leaves every file either old or new. Run the
-  command again to continue.
-- The command stops before it fetches when the location has too little space
-  for the new files, or when it is on a FAT file system and a new file has
-  4 GiB or more. A new file takes the place of its old file before the next
-  one is fetched, so the location needs room for the largest new file, and
-  not for all of them.
-- Only one command writes to a location at a time. `update` stops with a
-  message while a `download` or another `update` writes to the same
-  location.
-- When a changed build has another size, the memory rules of `analyse` are
-  applied to it again. The report says when the build fits worse than before.
-- A small file that you edited counts as changed, and is fetched again.
-- A build that came by torrent is updated like any other. The record does
-  not say where a file came from, and `update` does not read a torrent. It
-  compares the recorded SHA-256 with the one that Hugging Face publishes
-  now, and fetches the new file from Hugging Face.
-- A torrent describes the files of one commit and never changes. So when a
-  large file of a repo is replaced, the torrent file of that repo in the
-  location is removed. [`seed`](seed.md) then asks the torrent index again,
-  and seeds the repo only when the index has a torrent of the new files.
-- A newer model in another repo is not an update. It comes with a new version
+- **Replace.** A new file is fetched next to the old one, and takes its
+  place only when it has the size and the hash that Hugging Face publishes:
+  the SHA-256, or the Git blob id for a small file without one. An update
+  that is interrupted leaves every file either old or new.
+- **Space.** The command stops before it fetches when the location has no
+  room for the largest new file, or when it is on a FAT file system and a
+  new file has 4 GiB or more.
+- **One at a time.** Only one `download` or `update` writes to a location.
+- **Fit.** When a changed build has another size, the memory rules of
+  `analyse` are applied again, and the report says when it fits worse.
+- **Edited files.** A small file that you edited counts as changed, and is
+  fetched again.
+- **Torrents.** A build that came by torrent is updated from Hugging Face
+  like any other. When a large file is replaced, the torrent file of its
+  repo is removed, because a torrent describes the files of one commit.
+  [`seed`](seed.md) then asks the torrent index again.
+- **Not an update.** A newer model in another repo comes with a new version
   of `sea-oracle`.
-- An updated file is the one in the repo now, and not the one that the
-  catalogue recorded. The hash check does not show that the file is safe.
+- **Safety.** An updated file is the one in the repo now, and not the one
+  that the catalogue recorded. The hash check does not show that it is safe.
 
 ## Options
 

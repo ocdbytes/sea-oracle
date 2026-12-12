@@ -258,6 +258,22 @@ fn obstacle_text(obstacle: Obstacle) -> String {
     }
 }
 
+/// Returns why the location `root` cannot take the files that `jobs` still
+/// fetch, as sentences. The selection screen and the plan use it.
+fn job_problems(jobs: &[Job<'_>], root: &Path) -> Vec<String> {
+    let sizes: Vec<u64> = jobs
+        .iter()
+        .flat_map(Job::missing)
+        .map(Transfer::bytes)
+        .collect();
+    let needed = jobs.iter().map(|job| job.to_write(root)).sum();
+    let limit = hardware::mount_of(root).and_then(|mount| mount.file_limit());
+    download::obstacles(&sizes, needed, hardware::free_disk(root), limit)
+        .into_iter()
+        .map(obstacle_text)
+        .collect()
+}
+
 /// Checks that the location `root` can take the files that a command is
 /// about to fetch, for `download` and `update`.
 ///
@@ -1054,7 +1070,16 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
                 &location,
                 fetched.as_deref(),
             );
-            if screen::run(&mut state, paint, free)? == screen::Flow::Quit {
+            // Enter in the screen makes the check that the plan makes, so
+            // that a selection that does not fit stays on the screen.
+            let problems = |location: &str, selected: &[bool]| {
+                let root = paths::expand(location, paths::env);
+                Installed::load(&root)
+                    .ok()
+                    .and_then(|installed| jobs(&candidates, selected, &root, &installed).ok())
+                    .map_or_else(Vec::new, |jobs| job_problems(&jobs, &root))
+            };
+            if screen::run(&mut state, paint, free, problems)? == screen::Flow::Quit {
                 outln!("Nothing was downloaded.");
                 return Ok(());
             }

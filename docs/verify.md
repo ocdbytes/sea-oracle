@@ -25,10 +25,9 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
 | `verified` | The file has the recorded SHA-256. |
 | `size only` | The file has the recorded size. The record has no SHA-256 for it, because its download did not finish. |
 | `missing`, `wrong size`, `wrong SHA-256` | The file failed. The command ends with exit code 1. |
-| `cannot be read` | The file is there and cannot be read, for example for a missing permission. The line gives the reason. The file failed, and the other files are still checked. |
+| `cannot be read` | The file is there and cannot be read. The line gives the reason, and the other files are still checked. |
 
-The command also ends with exit code 1 when the location is not there, for
-example when a disk is not attached or the path has a typing error.
+The command also ends with exit code 1 when the location is not there.
 
 After a failure, delete each file that has a wrong size or SHA-256, and run
 `sea-oracle download` again. `download` skips a file that is there with the
