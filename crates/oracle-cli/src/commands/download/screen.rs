@@ -149,6 +149,8 @@ pub(crate) struct State<'a> {
     /// The text of the location while the user edits it.
     edit: Option<String>,
     free: Option<Gib>,
+    /// Why the location cannot take the selection, after Enter found it.
+    problem: Option<String>,
     /// How long ago the likes of the live models were fetched, such as
     /// `12 min ago`.
     fetched: Option<String>,
@@ -181,6 +183,7 @@ impl<'a> State<'a> {
             location: location.to_owned(),
             edit: None,
             free: None,
+            problem: None,
             fetched: fetched.map(str::to_owned),
         }
     }
@@ -193,6 +196,12 @@ impl<'a> State<'a> {
     /// Sets the free space of the download location, when it is known.
     pub(crate) fn set_free(&mut self, free: Option<Gib>) {
         self.free = free;
+    }
+
+    /// Sets why the location cannot take the selection. The text is shown
+    /// until the next key.
+    pub(crate) fn set_problem(&mut self, problem: String) {
+        self.problem = Some(problem);
     }
 
     /// Returns true while the user edits the download location.
@@ -252,6 +261,7 @@ impl<'a> State<'a> {
 
     /// Applies `action`. `page` is the number of builds the list shows.
     pub(crate) fn apply(&mut self, action: Action, page: usize) -> Flow {
+        self.problem = None;
         if let Some(text) = &mut self.edit {
             match action {
                 Action::Insert(c) => text.push(c),
@@ -392,12 +402,16 @@ impl<'a> State<'a> {
         });
 
         let selected = format!("{}, {size:.1} GiB", plural(count, "build"));
+        // The label takes 11 columns, and two spaces follow the selection.
+        let room = width.saturating_sub(selected.chars().count() + 13);
         let mut selection = format!(
             "{}{}",
             label("Selected"),
             paint.paint(Style::BOLD, selected)
         );
-        if self.free.is_some_and(|free| size > free) {
+        if let Some(problem) = &self.problem {
+            selection.push_str(&paint.paint(Style::RED, format!("  {}", clip(problem, room))));
+        } else if self.free.is_some_and(|free| size > free) {
             selection.push_str(&paint.paint(Style::RED, "  more than the free space"));
         }
         lines.push(selection);
@@ -779,7 +793,10 @@ impl Drop for Terminal {
 /// Shows the screen until the user accepts the selection or leaves.
 ///
 /// `free` returns the free space of a download location. It is called at
-/// the start and each time the user changes the location.
+/// the start and each time the user changes the location. `problems`
+/// returns why a location cannot take a selection. It is called when the
+/// user accepts: with a problem the screen stays open and shows it, so that
+/// the selection is not lost.
 ///
 /// # Errors
 ///
@@ -788,6 +805,7 @@ pub(crate) fn run(
     state: &mut State<'_>,
     paint: Painter,
     free: impl Fn(&str) -> Option<Gib>,
+    problems: impl Fn(&str, &[bool]) -> Vec<String>,
 ) -> io::Result<Flow> {
     state.set_free(free(state.location()));
     let _terminal = Terminal::enter()?;
@@ -817,6 +835,13 @@ pub(crate) fn run(
         let location = state.location().to_owned();
         match state.apply(action, State::page(height)) {
             Flow::Continue => {}
+            Flow::Download => {
+                let found = problems(state.location(), state.selected());
+                if found.is_empty() {
+                    return Ok(Flow::Download);
+                }
+                state.set_problem(found.join(" "));
+            }
             flow => return Ok(flow),
         }
         if state.location() != location {
@@ -1022,6 +1047,19 @@ mod tests {
         assert_eq!(lines[3], " Use case  [all]  security   coding ");
         assert_eq!(lines[4], format!(" {}", "─".repeat(98)));
         assert!(lines.iter().all(|line| line.chars().count() <= 100));
+        // What Enter found is shown in place of the hint, until the next key.
+        state.set_problem("The location has too little free space for 4.0 GiB.".to_owned());
+        assert_eq!(
+            state.render(100, 24, plain())[2],
+            " Selected  2 builds, 4.0 GiB  The location has too little free space for 4.0 GiB."
+        );
+        let narrow = state.render(72, 24, plain());
+        assert!(narrow[2].ends_with('…') && narrow[2].chars().count() <= 72);
+        state.apply(Action::Down, 5);
+        assert_eq!(
+            state.render(100, 24, plain())[2],
+            " Selected  2 builds, 4.0 GiB  more than the free space"
+        );
     }
 
     #[test]

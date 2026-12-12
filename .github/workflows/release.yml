@@ -2,8 +2,8 @@ name: Release
 
 # Publishes a release when a version tag is pushed:
 #
-#   git tag v0.0.4
-#   git push origin v0.0.4
+#   git tag v0.0.5
+#   git push origin v0.0.5
 #
 # The release holds the files that install.sh downloads: for each platform
 # an archive with the program and the SHA-256 of the archive, and install.sh

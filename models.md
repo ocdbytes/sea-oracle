@@ -924,7 +924,7 @@ environment variable is set. The file starts with comment lines that describe
 the device, followed by CSV:
 
 ```text
-# sea-oracle saved list, version 2, sea-oracle 0.0.4
+# sea-oracle saved list, version 2, sea-oracle 0.0.5
 # device: Apple M4 Pro
 # os: macos
 # arch: aarch64
@@ -1024,6 +1024,14 @@ rows.
 | `l` | Edit the download location. Enter accepts, Esc cancels. A leading `~` is the home folder. |
 | Enter | Download the selection |
 | `q` or Esc | Leave without a download |
+
+Enter makes the check of section 13.4 for the selection and the location:
+the free space for the bytes still to write, and the largest file of a FAT
+file system. With a problem, the screen stays open and the `Selected` line
+shows it in red until the next key, so the selection is not lost. Before
+that, the line says `more than the free space` when the size of the
+selection is larger than the free space, without a look at the files that
+are already there.
 
 ### 13.4 How a file is fetched
 
