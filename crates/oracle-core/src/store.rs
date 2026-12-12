@@ -5,7 +5,7 @@
 //! file starts with comment lines that describe the device, followed by CSV:
 //!
 //! ```text
-//! # sea-oracle saved list, version 2, sea-oracle 0.0.3
+//! # sea-oracle saved list, version 2, sea-oracle 0.0.4
 //! # device: Apple M4 Pro
 //! # os: macos
 //! # arch: aarch64

@@ -72,6 +72,20 @@ numbers never decide which files are downloaded or which SHA-256 is accepted.
   You can interrupt a download and run the command again. A partial file
   that is larger than the file cannot be continued, so it is removed and the
   file is fetched from its start.
+- A download that was stopped is offered again. When you run
+  `sea-oracle download` without `--essential`, `--supported` or `--all`,
+  the command first looks for a download that did not complete: in the
+  location of `--dir` or `--disk`, and without these options also in the
+  location of your last download. It names the builds and asks
+  `Continue it? [Y/n]`. With yes, or with `--yes`, it continues these
+  builds in that location and does not open the selection screen. With no,
+  it does not offer that download again and opens the selection screen.
+- A download that a version before 0.0.4 stopped is offered too. That
+  version left no list of the selected builds, so the command offers the
+  builds of the record that lack a file: these are the builds that had
+  started. A build that you had selected and that had not started is not
+  known. Select it again, and the files that are there are skipped. Name
+  the location with `--dir` or `--disk` for this first run.
 - The command stops before it starts when the location has too little free
   space. Data that an earlier run left counts as there, so a download that
   was stopped needs room for the rest only.
@@ -228,7 +242,8 @@ What you should know:
   `--no-torrent` uses Hugging Face only.
 - **Unfinished data** of a torrent is kept in the folder `.torrents` of the
   location, in a folder for each repo, and the next run continues it, also
-  with another torrent of the same repo.
+  with another torrent of the same repo. Data that a version before 0.0.4
+  left in a folder named by the info-hash is moved there first.
 
 ## The device check
 

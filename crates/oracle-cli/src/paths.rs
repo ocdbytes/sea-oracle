@@ -33,6 +33,11 @@ pub(crate) fn likes(home: &Path) -> PathBuf {
     home.join("likes.csv")
 }
 
+/// Returns the file in `home` that holds the location of the last download.
+pub(crate) fn last_location(home: &Path) -> PathBuf {
+    home.join("last-location")
+}
+
 /// Returns the default download location in `home`.
 pub(crate) fn models(home: &Path) -> PathBuf {
     home.join("models")

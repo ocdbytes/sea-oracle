@@ -470,7 +470,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         if !io::stdin().is_terminal() {
             return Err("pass --yes to update without a question".into());
         }
-        if !confirm("Fetch these files and replace the old ones?")? {
+        if !confirm("Fetch these files and replace the old ones?", false)? {
             outln!("Nothing was changed.");
             return tally.problems();
         }

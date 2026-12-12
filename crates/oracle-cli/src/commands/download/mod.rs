@@ -513,16 +513,91 @@ pub(super) fn obtain_token(paint: Painter) -> Result<Token> {
     Ok(token)
 }
 
-/// Asks `question` and returns true when the user answers yes.
+/// Asks `question` and returns true when the user answers yes. An empty
+/// answer gives `default`.
 ///
 /// # Errors
 ///
 /// Returns an error when the answer cannot be read.
-pub(super) fn confirm(question: &str) -> io::Result<bool> {
-    out!("{question} [y/N] ");
+pub(super) fn confirm(question: &str, default: bool) -> io::Result<bool> {
+    out!("{question} {} ", if default { "[Y/n]" } else { "[y/N]" });
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
-    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+    Ok(match line.trim() {
+        "" => default,
+        answer => matches!(answer, "y" | "Y" | "yes"),
+    })
+}
+
+/// Builds, each given as its repo id and its name.
+type Builds = Vec<(String, String)>;
+
+/// Finds a download that was stopped before it was complete, and asks
+/// whether to continue it. Returns its location and its builds when the
+/// user agrees, or passed `--yes`.
+///
+/// The location of the options is looked at, and without `--dir` and
+/// `--disk` also the location of the last download. The builds come from
+/// the note of the download. A location without a note, as a version
+/// before 0.0.4 left it, gives the builds of its record that lack a file. A
+/// download that the user does not continue is not offered again.
+///
+/// # Errors
+///
+/// Returns an error when the location is not known, the answer cannot be
+/// read, or the input is not a terminal and `--yes` is not given.
+fn stopped_download(args: &Args, home: &Path) -> Result<Option<(PathBuf, Builds)>> {
+    let mut places = vec![args.location.path()?];
+    if args.location == paths::Location::default()
+        && let Ok(last) = std::fs::read_to_string(paths::last_location(home))
+    {
+        let last = PathBuf::from(last.trim());
+        if !last.as_os_str().is_empty() && !places.contains(&last) {
+            places.push(last);
+        }
+    }
+    for place in places {
+        let builds = match download::pending(&place) {
+            Some(builds) => builds,
+            None => Installed::load(&place)
+                .ok()
+                .and_then(|installed| installed.incomplete(&place).ok())
+                .unwrap_or_default(),
+        };
+        if builds.is_empty() {
+            continue;
+        }
+        outln!(
+            "A download of {} to {} was stopped before it was complete:",
+            plural(builds.len(), "build"),
+            paths::display(&place, paths::env)
+        );
+        for (model, build) in &builds {
+            outln!("  {model}  {build}");
+        }
+        if !args.yes && !io::stdin().is_terminal() {
+            return Err("pass --yes to continue the download that was stopped".into());
+        }
+        if args.yes || confirm("Continue it?", true)? {
+            return Ok(Some((place, builds)));
+        }
+        // An empty note: the builds of the record are not offered again.
+        let _ = download::save_pending(&place, &[]);
+    }
+    Ok(None)
+}
+
+/// Returns, for each candidate, whether it is one of `builds`, each given
+/// as its repo id and its name.
+fn selection_of(candidates: &[Candidate<'_>], builds: &[(String, String)]) -> Vec<bool> {
+    candidates
+        .iter()
+        .map(|candidate| {
+            builds.iter().any(|(model, build)| {
+                candidate.model().id() == model && candidate.build().file() == build
+            })
+        })
+        .collect()
 }
 
 /// Formats the files that failed and their reasons as one line per reason.
@@ -941,21 +1016,36 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     let saved = load_saved_list(&home, args.any_device, paint)?;
 
     let preset = args.preset();
+    // Without a preset, a download that was stopped is offered before the
+    // selection screen.
+    let stopped = match preset {
+        Some(_) => None,
+        None => stopped_download(args, &home)?,
+    };
     // Only the selection screen shows likes and credibility, so the current
     // numbers are read only when it opens.
-    let (catalogue, fetched) = match preset {
-        Some(_) => (Catalogue::load()?, None),
-        None => catalogue_for_the_screen(&home, paint)?,
+    let (catalogue, fetched) = match (&preset, &stopped) {
+        (None, None) => catalogue_for_the_screen(&home, paint)?,
+        _ => (Catalogue::load()?, None),
     };
     let candidates = download::candidates(&catalogue, &saved);
     let free = |location: &str| hardware::free_disk(&paths::expand(location, paths::env));
 
-    let (selected, confirmed) = match preset {
-        Some(preset) => (
+    let (selected, confirmed) = match (preset, stopped) {
+        (Some(preset), _) => (
             download::preselect(&candidates, preset, args.usecase),
             false,
         ),
-        None => {
+        (None, Some((place, builds))) => {
+            let selected = selection_of(&candidates, &builds);
+            // Builds that this version no longer has cannot be continued.
+            if !selected.contains(&true) {
+                download::clear_pending(&place);
+            }
+            location = paths::display(&place, paths::env);
+            (selected, true)
+        }
+        (None, None) => {
             let mut state = screen::State::new(
                 candidates.clone(),
                 Preset::Essential,
@@ -1011,12 +1101,12 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         if !io::stdin().is_terminal() {
             return Err("pass --yes to download without a question".into());
         }
-        if !confirm("Start the download?")? {
+        if !confirm("Start the download?", false)? {
             outln!("Nothing was downloaded.");
             return Ok(());
         }
     }
-    fetch(args, jobs, &root, saved.device(), paint)
+    fetch(args, jobs, &home, &root, saved.device(), paint)
 }
 
 /// Fetches the builds of `jobs` into `root`, after the user agreed to the
@@ -1030,6 +1120,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
 fn fetch(
     args: &Args,
     mut jobs: Vec<Job<'_>>,
+    home: &Path,
     root: &Path,
     device: &Device,
     paint: Painter,
@@ -1042,6 +1133,17 @@ fn fetch(
     // The record is read again under the lock: another command may have changed it.
     let _lock = installed::lock(root)?;
     let mut installed = Installed::load(root)?;
+    // The builds and the location are noted, so that the next run can offer
+    // to continue this download when it is stopped.
+    let builds: Vec<(&str, &str)> = jobs
+        .iter()
+        .map(|job| (job.candidate.model().id(), job.candidate.build().file()))
+        .collect();
+    download::save_pending(root, &builds)?;
+    for job in &jobs {
+        download::adopt_old_staging(root, job.candidate.model().id(), &job.transfers);
+    }
+    let _ = std::fs::write(paths::last_location(home), root.display().to_string());
     if !args.no_torrent && jobs.iter().any(Job::asks_index) {
         let text = "Asking the torrent index ...";
         outln!("{}", paint.paint(Style::DIM, text));
@@ -1067,6 +1169,9 @@ fn fetch(
         paint,
     );
     drop(screen);
+    if result.is_ok() {
+        download::clear_pending(root);
+    }
     result
 }
 
@@ -1189,6 +1294,23 @@ mod tests {
         assert_eq!(file_size(1609), "2 KiB");
         assert_eq!(file_size(5 * 1024 * 1024 / 2), "2.5 MiB");
         assert_eq!(file_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+    }
+
+    #[test]
+    fn the_builds_of_a_stopped_download_are_selected_again() {
+        let catalogue = fixtures::catalogue(
+            "pub/one,f,moe,,high,1,stock,,\npub/two,f,moe,,high,1,stock,,\n",
+            "pub/one,one.gguf,gguf,1,0,rev\npub/two,two.gguf,gguf,1,0,rev\n",
+            "",
+            "",
+        );
+        let saved = SavedList::from_assessments(Device::new(&pc(), Gib::new(2.0), true), &[]);
+        let candidates = download::candidates(&catalogue, &saved);
+        let build = |model: &str, file: &str| (model.to_owned(), file.to_owned());
+        // A build that this version no longer has is left out.
+        let builds = [build("pub/two", "two.gguf"), build("gone/model", "x.gguf")];
+        assert_eq!(selection_of(&candidates, &builds), [false, true]);
+        assert_eq!(selection_of(&candidates, &[]), [false, false]);
     }
 
     #[test]

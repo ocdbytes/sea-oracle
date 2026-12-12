@@ -5,10 +5,12 @@
 | `~/.local/bin/sea-oracle` | The program, put there by `install.sh` |
 | `~/.sea-oracle/supported.csv` | The builds that run here and the device they were found for, written by `analyse` |
 | `~/.sea-oracle/likes.csv` | The likes and download counts that `download` last fetched from Hugging Face |
+| `~/.sea-oracle/last-location` | The location of your last download, so that `download` can offer to continue it |
 | `~/.sea-oracle/models/` | The default download location |
 | `sea-oracle/models/` on an attached disk | The download location of `--disk` |
 | `installed.csv` in a download location | The record of the files that `download` and `update` put there, each with its commit, size and SHA-256 |
 | `.torrents/publisher/model/` in a download location | The data of a torrent of a repo that is not complete. `download` removes it when the files of the build are complete. |
+| `download.pending` in a download location | The builds of a download that was started and is not complete. `download` removes it when every file is there, or when you choose not to continue. |
 | `.lock` in a download location | An empty file that `download` and `update` lock while they write to the location, so that only one of them does. It stays there and can be deleted when no command runs. |
 | `publisher/model.torrent` in a download location | The file list of the torrent of a repo, written by `download` and `seed`. `seed` reads it in place of an answer from the index and from peers. |
 | A file ending in `.part` | Data that is not complete yet: a file that is being downloaded, or one of the files above while it is written. The file gets its name when it is complete, and the next run continues or replaces what a stopped command left. |
