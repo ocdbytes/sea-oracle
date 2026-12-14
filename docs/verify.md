@@ -27,10 +27,13 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
 | `missing`, `wrong size`, `wrong SHA-256` | The file failed. The command ends with exit code 1. |
 | `cannot be read` | The file is there and cannot be read. The line gives the reason, and the other files are still checked. |
 
-The command also ends with exit code 1 when the location is not there.
+The command also ends with exit code 1 when the location is not there, or is
+a file. When another command writes to the location while files fail, it
+says so: run `verify` again when that command ends.
 
 After a failure, delete each file that has a wrong size or SHA-256, and run
-`sea-oracle download` again. `download` skips a file that is there with the
+the `download` command that the message names, with the `--dir` of the
+location. `download` skips a file that is there with the
 right size, so it does not replace a file with a wrong SHA-256 by itself.
 
 ## Options

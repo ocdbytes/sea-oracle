@@ -44,7 +44,6 @@ const TOOL_LIMIT: Duration = Duration::from_secs(10);
 
 /// The error returned when a [`Hardware`] cannot be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum HardwareError {
     /// The system memory was not detected and not given.
     UnknownMemory,
@@ -79,7 +78,7 @@ impl Hardware {
     /// | System | Memory | GPU memory |
     /// |---|---|---|
     /// | macOS | `sysctl` | shared pool on Apple Silicon |
-    /// | Linux | `/proc/meminfo` | NVIDIA through `nvidia-smi`, AMD through sysfs |
+    /// | Linux | `/proc/meminfo` | `nvidia-smi` for NVIDIA, sysfs for AMD |
     ///
     /// A value that cannot be detected stays unset, and the caller must
     /// supply it. Intel GPUs are not detected.
@@ -156,7 +155,8 @@ impl Hardware {
         }
     }
 
-    /// Returns the system RAM a model can use in addition to [`Self::gpu_pool`].
+    /// Returns the system RAM a model can use in addition to
+    /// [`Self::gpu_pool`].
     ///
     /// Zero on shared memory, because the shared pool is counted once.
     pub fn ram_pool(&self) -> Gib {
@@ -174,7 +174,8 @@ impl Hardware {
 pub struct HardwareBuilder {
     name: String,
     ram: Option<Gib>,
-    vram: Gib,
+    /// The memory of each GPU. The default reserve is that of each card.
+    cards: Vec<Gib>,
     shared: bool,
     apple: bool,
     disk: Option<Gib>,
@@ -200,7 +201,8 @@ impl HardwareBuilder {
     /// This describes a GPU with its own memory, so it also clears the shared
     /// memory layout and the Apple Silicon flag.
     pub fn vram(mut self, vram: Gib) -> Self {
-        self.vram = vram;
+        // A total that is given is taken as one card.
+        self.cards = vec![vram];
         self.shared = false;
         self.apple = false;
         self
@@ -257,14 +259,20 @@ impl HardwareBuilder {
         } else {
             RAM_RESERVE
         };
-        let vram = if self.shared { Gib::ZERO } else { self.vram };
-        let gpu_default = if vram == Gib::ZERO {
-            Gib::ZERO
-        } else if vram <= SMALL_CARD {
-            VRAM_RESERVE_SMALL
-        } else {
-            VRAM_RESERVE_LARGE
-        };
+        let cards: &[Gib] = if self.shared { &[] } else { &self.cards };
+        let vram = cards.iter().fold(Gib::ZERO, |sum, card| sum + *card);
+        // Each card keeps its own reserve (section 12.3).
+        let gpu_default = cards
+            .iter()
+            .filter(|card| **card > Gib::ZERO)
+            .map(|card| {
+                if *card <= SMALL_CARD {
+                    VRAM_RESERVE_SMALL
+                } else {
+                    VRAM_RESERVE_LARGE
+                }
+            })
+            .fold(Gib::ZERO, |sum, reserve| sum + reserve);
         Ok(Hardware {
             name: self.name,
             ram: self.ram.ok_or(HardwareError::UnknownMemory)?,
@@ -283,14 +291,8 @@ impl HardwareBuilder {
 }
 
 /// Runs a command and returns its standard output, or `None` when it fails
-/// or does not end within [`TOOL_LIMIT`].
-fn output_of<S: AsRef<OsStr>>(program: &str, args: &[S]) -> Option<String> {
-    output_within(program, args, TOOL_LIMIT)
-}
-
-/// Runs a command and returns its standard output, or `None` when it fails
 /// or does not end within `limit`. The command is then killed.
-fn output_within<S: AsRef<OsStr>>(program: &str, args: &[S], limit: Duration) -> Option<String> {
+fn output_of<S: AsRef<OsStr>>(program: &str, args: &[S], limit: Duration) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -312,7 +314,8 @@ fn output_within<S: AsRef<OsStr>>(program: &str, args: &[S], limit: Duration) ->
                 std::thread::sleep(Duration::from_millis(5));
             }
             _ => {
-                // Not waited for: a tool that hangs in a system call can outlive the signal.
+                // Not waited for: a tool that hangs in a system call can
+                // outlive the signal.
                 let _ = child.kill();
                 return None;
             }
@@ -342,13 +345,13 @@ fn parse_meminfo(text: &str) -> Option<Gib> {
 /// Parses the output of
 /// `nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits`.
 ///
-/// The output has one line per GPU with its memory in MiB. Returns the sum.
-fn parse_nvidia_smi(text: &str) -> Gib {
-    let mib: f64 = text
-        .lines()
+/// The output has one line per GPU with its memory in MiB. Returns the
+/// memory of each GPU.
+fn parse_nvidia_smi(text: &str) -> Vec<Gib> {
+    text.lines()
         .filter_map(|line| line.trim().parse::<f64>().ok())
-        .sum();
-    Gib::from_mib(mib)
+        .map(Gib::from_mib)
+        .collect()
 }
 
 /// Runs `df -P -k` for the disk that holds `path`, and returns its output.
@@ -381,6 +384,7 @@ fn df(path: &Path) -> Option<String> {
             option("--"),
             existing.as_os_str(),
         ],
+        TOOL_LIMIT,
     )
 }
 
@@ -519,7 +523,7 @@ fn parse_proc_mounts(text: &str) -> Vec<Mount> {
 /// they cannot be read.
 fn mounts() -> Vec<Mount> {
     if cfg!(target_os = "macos") {
-        output_of::<&str>("mount", &[]).map_or_else(Vec::new, |text| parse_mount(&text))
+        output_of::<&str>("mount", &[], TOOL_LIMIT).map_or_else(Vec::new, |text| parse_mount(&text))
     } else {
         std::fs::read_to_string("/proc/mounts")
             .map_or_else(|_| Vec::new(), |text| parse_proc_mounts(&text))
@@ -558,20 +562,20 @@ fn mount_at(mounts: Vec<Mount>, point: &Path) -> Option<Mount> {
     mounts.into_iter().rfind(|mount| mount.point == point)
 }
 
-/// Returns the memory of all AMD GPUs, read from sysfs below `drm`.
+/// Returns the memory of each AMD GPU, read from sysfs below `drm`.
 ///
 /// The amdgpu driver writes the VRAM of each card in bytes to
 /// `card<N>/device/mem_info_vram_total`. `drm` is `/sys/class/drm` on a real
 /// system.
 ///
-/// A card whose memory is not above [`VRAM_RESERVE_SMALL`] adds nothing,
+/// A card whose memory is not above [`VRAM_RESERVE_SMALL`] is left out,
 /// because it has no usable memory by itself. This keeps an integrated GPU
-/// with a small memory carve-out out of the sum.
-fn amd_vram(drm: &Path) -> Gib {
+/// with a small memory carve-out out of the cards.
+fn amd_vram(drm: &Path) -> Vec<Gib> {
     let Ok(entries) = std::fs::read_dir(drm) else {
-        return Gib::ZERO;
+        return Vec::new();
     };
-    let bytes: f64 = entries
+    entries
         .filter_map(|entry| entry.ok())
         // Skip connector entries such as `card0-DP-1`.
         .filter(|entry| {
@@ -588,31 +592,35 @@ fn amd_vram(drm: &Path) -> Gib {
                 .parse::<f64>()
                 .ok()
         })
-        .filter(|bytes| Gib::from_bytes(*bytes) > VRAM_RESERVE_SMALL)
-        .sum();
-    Gib::from_bytes(bytes)
+        .map(Gib::from_bytes)
+        .filter(|card| *card > VRAM_RESERVE_SMALL)
+        .collect()
 }
 
-/// Returns the memory of all NVIDIA GPUs, or zero when `nvidia-smi` fails.
-fn nvidia_vram() -> Gib {
+/// Returns the memory of each NVIDIA GPU, or none when `nvidia-smi` fails.
+fn nvidia_vram() -> Vec<Gib> {
     output_of(
         "nvidia-smi",
         &["--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+        TOOL_LIMIT,
     )
-    .map_or(Gib::ZERO, |text| parse_nvidia_smi(&text))
+    .map_or_else(Vec::new, |text| parse_nvidia_smi(&text))
 }
 
+/// Probes a Mac: its processor, its memory and its free disk space.
 fn detect_macos() -> HardwareBuilder {
     // Apple Silicon has one memory pool. An Intel Mac is treated as CPU only.
     // The x86_64 build also runs on Apple Silicon, under Rosetta, so the
     // processor is read at run time too.
     let apple = cfg!(target_arch = "aarch64")
-        || output_of("sysctl", &["-n", "hw.optional.arm64"]).is_some_and(|text| text.trim() == "1");
+        || output_of("sysctl", &["-n", "hw.optional.arm64"], TOOL_LIMIT)
+            .is_some_and(|text| text.trim() == "1");
     HardwareBuilder {
-        name: output_of("sysctl", &["-n", "machdep.cpu.brand_string"])
+        name: output_of("sysctl", &["-n", "machdep.cpu.brand_string"], TOOL_LIMIT)
             .map(|name| name.trim().to_owned())
             .unwrap_or_default(),
-        ram: output_of("sysctl", &["-n", "hw.memsize"]).and_then(|text| parse_bytes(&text)),
+        ram: output_of("sysctl", &["-n", "hw.memsize"], TOOL_LIMIT)
+            .and_then(|text| parse_bytes(&text)),
         shared: apple,
         apple,
         disk: free_disk(Path::new(".")),
@@ -620,11 +628,12 @@ fn detect_macos() -> HardwareBuilder {
     }
 }
 
+/// Probes a Linux machine: its memory, its GPUs and its free disk space.
 fn detect_linux() -> HardwareBuilder {
     // A machine with an NVIDIA card often also has an integrated AMD GPU with
     // a small memory carve-out. Counting both would overstate the GPU memory.
     let nvidia = nvidia_vram();
-    let vram = if nvidia > Gib::ZERO {
+    let cards = if nvidia.iter().any(|card| *card > Gib::ZERO) {
         nvidia
     } else {
         amd_vram(Path::new("/sys/class/drm"))
@@ -634,7 +643,7 @@ fn detect_linux() -> HardwareBuilder {
         ram: std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|text| parse_meminfo(&text)),
-        vram,
+        cards,
         disk: free_disk(Path::new(".")),
         ..HardwareBuilder::default()
     }
@@ -694,6 +703,23 @@ mod tests {
         };
         assert_eq!(reserve(16.0), Gib::new(1.5));
         assert_eq!(reserve(16.5), Gib::new(1.0));
+    }
+
+    #[test]
+    fn each_card_keeps_its_own_reserve() {
+        let cards = |cards: &[f64]| HardwareBuilder {
+            ram: Some(Gib::new(64.0)),
+            cards: cards.iter().map(|gib| Gib::new(*gib)).collect(),
+            ..HardwareBuilder::default()
+        };
+        // Two cards of 12 GiB: 1.5 GiB each, and not 1 GiB for 24 GiB.
+        let two = cards(&[12.0, 12.0]).build().unwrap();
+        assert_eq!(
+            (two.vram(), two.gpu_reserve()),
+            (Gib::new(24.0), Gib::new(3.0))
+        );
+        let mixed = cards(&[8.0, 24.0]).build().unwrap();
+        assert_eq!(mixed.gpu_reserve(), Gib::new(2.5));
     }
 
     #[test]
@@ -765,8 +791,9 @@ mod tests {
         assert_eq!(parse_meminfo("MemFree: 1 kB\n"), None);
 
         // Two GPUs of 24564 MiB each.
-        assert_eq!(parse_nvidia_smi("24564\n24564\n"), Gib::from_mib(49_128.0));
-        assert_eq!(parse_nvidia_smi("command not found\n"), Gib::ZERO);
+        let card = Gib::from_mib(24_564.0);
+        assert_eq!(parse_nvidia_smi("24564\n24564\n"), [card, card]);
+        assert!(parse_nvidia_smi("command not found\n").is_empty());
 
         let df = "Filesystem 1024-blocks      Used Available Capacity Mounted on\n\
                   /dev/disk3s5  482797652 351012400 115343360    76% /System/Volumes/Data\n";
@@ -790,13 +817,16 @@ mod tests {
     fn a_tool_is_stopped_at_the_time_limit() {
         let started = Instant::now();
         assert_eq!(
-            output_within("sleep", &["30"], Duration::from_millis(100)),
+            output_of("sleep", &["30"], Duration::from_millis(100)),
             None
         );
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(output_of("echo", &["read"]), Some("read\n".to_owned()));
-        assert_eq!(output_of::<&str>("false", &[]), None);
-        let large = output_of("sh", &["-c", "head -c 300000 /dev/zero"]);
+        assert_eq!(
+            output_of("echo", &["read"], TOOL_LIMIT),
+            Some("read\n".to_owned())
+        );
+        assert_eq!(output_of::<&str>("false", &[], TOOL_LIMIT), None);
+        let large = output_of("sh", &["-c", "head -c 300000 /dev/zero"], TOOL_LIMIT);
         assert_eq!(large.map(|text| text.len()), Some(300_000));
     }
 
@@ -887,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn amd_vram_sums_the_cards_and_skips_connectors() {
+    fn amd_vram_lists_the_cards_and_skips_connectors() {
         let drm = crate::fixtures::temp("drm");
         let write = |card: &str, bytes: &str| {
             let dir = drm.join(card).join("device");
@@ -902,9 +932,12 @@ mod tests {
         write("card4", "1610612736\n");
         std::fs::create_dir_all(drm.join("card2").join("device")).unwrap();
 
-        let total = amd_vram(&drm);
+        let mut cards = amd_vram(&drm);
         std::fs::remove_dir_all(&drm).unwrap();
-        assert_eq!(total, Gib::from_bytes(17_163_091_968.0 + 8_589_934_592.0));
-        assert_eq!(amd_vram(Path::new("/nonexistent/drm")), Gib::ZERO);
+        // The order of a folder is not fixed.
+        cards.sort_by(Gib::total_cmp);
+        let expected = [8_589_934_592.0, 17_163_091_968.0].map(Gib::from_bytes);
+        assert_eq!(cards, expected);
+        assert!(amd_vram(Path::new("/nonexistent/drm")).is_empty());
     }
 }

@@ -24,18 +24,21 @@ use std::path::Path;
 
 use oracle_core::Gib;
 use oracle_core::catalogue::{Build, Catalogue};
-use oracle_core::download::{self, Token, Transfer};
+use oracle_core::curl;
+use oracle_core::download::{self, Transfer};
 use oracle_core::fit;
 use oracle_core::hardware::{self, Hardware};
+use oracle_core::hub::Token;
 use oracle_core::installed::{self, Installed};
 use oracle_core::store::SavedList;
 use oracle_core::update::{self, Change, Kind, Listing, Status, Unreachable};
 
-use super::download::{check_destination, confirm, file_size, gib, obtain_token, screen};
-use super::progress::Meter;
-use super::{Result, failed_files, load_record, plural, with_causes};
+use super::{Result, command_for, failed_files, load_record, needs_login, obtain_token, refusal};
+use crate::format::{file_size, fit_status, gib, plural, with_causes};
 use crate::paths;
+use crate::progress::Meter;
 use crate::style::{Painter, Style};
+use crate::terminal::confirm;
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
 pub(crate) struct Args {
@@ -44,8 +47,9 @@ pub(crate) struct Args {
 
     /// Send your Hugging Face token, which gated repos need
     ///
-    /// The token is taken from HF_TOKEN or from your Hugging Face login. If
-    /// neither is set, you are asked for it. It is sent only to fetch files.
+    /// The token is taken from `HF_TOKEN` or from your Hugging Face login.
+    /// If neither is set, you are asked for it. It is sent only to fetch
+    /// files.
     #[arg(long)]
     with_hf_token: bool,
 
@@ -76,7 +80,7 @@ impl Tally {
     ///
     /// `update` does not repair either case, so the command fails for it
     /// after it has handled the builds that it could update.
-    fn problems(&self) -> Result<()> {
+    fn problems(&self, root: &Path) -> Result<()> {
         let mut problems = Vec::new();
         if self.unreachable > 0 {
             let builds = self.unreachable;
@@ -84,8 +88,10 @@ impl Tally {
         }
         if self.missing > 0 {
             problems.push(format!(
-                "{} not on disk: run `sea-oracle download` for the incomplete builds again",
-                plural(self.missing, "file")
+                "{} missing or cut short on disk: run `{}` to fetch {} again",
+                plural(self.missing, "file"),
+                command_for("download", root),
+                if self.missing == 1 { "it" } else { "them" }
             ));
         }
         if problems.is_empty() {
@@ -121,17 +127,20 @@ fn why(reason: Unreachable) -> String {
 /// Returns the lines that describe one build: its state, then one line for
 /// each file that is not the same as on Hugging Face.
 ///
-/// The files that are not on disk are counted and not listed, because an
-/// interrupted download can leave many. `verify` lists them.
-fn describe(changes: &[Change], listing: &Listing, paint: Painter) -> Vec<String> {
+/// The files that are not on disk with their recorded size are counted and
+/// not listed, because an interrupted download can leave many. `verify`
+/// lists them. `root` is the location, which the advice names.
+fn describe(changes: &[Change], listing: &Listing, root: &Path, paint: Painter) -> Vec<String> {
     let missing = changes
         .iter()
         .filter(|change| change.kind() == Kind::Missing)
         .count();
     let absent = format!(
-        "{} of {} not on disk; run `sea-oracle download` for this build again",
+        "{} of {} missing or cut short on disk; run `{}` to fetch {} again",
         missing,
-        plural(changes.len(), "file")
+        plural(changes.len(), "file"),
+        command_for("download", root),
+        if missing == 1 { "it" } else { "them" }
     );
     let head = |style: Style, state: &str, rest: String| {
         format!(
@@ -162,8 +171,6 @@ fn describe(changes: &[Change], listing: &Listing, paint: Painter) -> Vec<String
             );
             head(Style::YELLOW, "changed", rest)
         }
-        // A state that a later version of the core adds.
-        _ => head(Style::YELLOW, "not compared", String::new()),
     }];
     for change in changes {
         let size = |bytes: Option<u64>| file_size(bytes.unwrap_or(0));
@@ -235,7 +242,7 @@ fn fit_warning(
         fit::fit_of(catalogue, hw, model, &sized, *context)
     };
     let (old, new) = (fit_with(before), fit_with(after));
-    let text = |fit| screen::status(Some(fit)).1;
+    let text = |fit| fit_status(Some(fit)).1;
     (new > old).then(|| {
         format!(
             "With {} the build fits worse on this machine. Before: {}. After the update: {}.",
@@ -309,7 +316,7 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
             }
         };
         let changes = update::compare(build, listing, root)?;
-        for line in describe(&changes, listing, paint) {
+        for line in describe(&changes, listing, root, paint) {
             outln!("{line}");
         }
         tally.missing += changes
@@ -340,7 +347,6 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
                         .collect(),
                 });
             }
-            _ => {}
         }
     }
     Ok((plans, tally))
@@ -354,7 +360,8 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
 /// right for every file. A file that fails is reported, and the update goes
 /// on with the next file.
 ///
-/// Returns the number of files that were fetched and that failed.
+/// Returns the number of files that were fetched and that failed, and
+/// whether Hugging Face refused one for want of a login.
 ///
 /// # Errors
 ///
@@ -365,7 +372,7 @@ fn execute(
     root: &Path,
     installed: &mut Installed,
     paint: Painter,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, bool)> {
     let total: usize = plans.iter().map(|plan| plan.transfers.len()).sum();
     let bytes: u64 = plans
         .iter()
@@ -373,7 +380,7 @@ fn execute(
         .map(Transfer::bytes)
         .sum();
     let mut meter = Meter::new(bytes);
-    let (mut number, mut fetched, mut failed) = (0, 0, 0);
+    let (mut number, mut fetched, mut failed, mut login) = (0, 0, 0, false);
     for plan in plans {
         outln!("{}", paint.paint(Style::BOLD, &plan.model));
         for transfer in &plan.transfers {
@@ -411,13 +418,14 @@ fn execute(
                 }
                 Err(error) => {
                     failed += 1;
+                    login |= needs_login(&error);
                     let reason = with_causes(&error);
                     outln!("  {} {reason}", paint.paint(Style::RED, "failed:"));
                 }
             }
         }
     }
-    Ok((fetched, failed))
+    Ok((fetched, failed, login))
 }
 
 /// Runs the command.
@@ -433,7 +441,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     let Some(installed) = load_record(&root, paint)? else {
         return Ok(());
     };
-    download::check_curl()?;
+    curl::check()?;
     let (plans, tally) = check(&installed, &root, paint)?;
     outln!(
         "\n{} changed, {} up to date, {} incomplete, {} removed upstream, {} not reachable.",
@@ -444,7 +452,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         tally.unreachable
     );
     if plans.is_empty() {
-        return tally.problems();
+        return tally.problems(&root);
     }
 
     let sizes: Vec<u64> = plans
@@ -461,10 +469,14 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
             .map(|transfer| (transfer.bytes(), transfer.bytes_in_place())),
     );
     let free = hardware::free_disk(&root);
-    check_destination(&root, &sizes, needed, free, "", args.dry_run, paint)?;
+    let refused = refusal(&root, &sizes, needed, free, "");
+    if let (Some(text), false) = (&refused, args.dry_run) {
+        return Err(text.clone().into());
+    }
     if args.dry_run {
         outln!("Dry run: nothing was changed.");
-        return tally.problems();
+        // A dry run ends as the real run would: with the refusal first.
+        return refused.map_or_else(|| tally.problems(&root), |text| Err(text.into()));
     }
     if !args.yes {
         if !io::stdin().is_terminal() {
@@ -472,23 +484,34 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         }
         if !confirm("Fetch these files and replace the old ones?", false)? {
             outln!("Nothing was changed.");
-            return tally.problems();
+            return tally.problems(&root);
         }
     }
     let token = args
         .with_hf_token
         .then(|| obtain_token(paint))
         .transpose()?;
-    // The record is read again under the lock: another command may have changed it.
+    // The record is read again under the lock: another command may have changed
+    // it.
     let _lock = installed::lock(&root)?;
+    let checked = installed;
     let mut installed = Installed::load(&root)?;
-    let (fetched, failed) = execute(&plans, token.as_ref(), &root, &mut installed, paint)?;
+    // The plans come from the record that was checked. Another command may
+    // have changed it while this one waited for its question or its token.
+    if installed != checked {
+        return Err(
+            "the record of the location changed while this command waited; \
+                    run it again to compare the files that are there now"
+                .into(),
+        );
+    }
+    let (fetched, failed, login) = execute(&plans, token.as_ref(), &root, &mut installed, paint)?;
     outln!("\n{fetched} fetched and checked, {failed} failed.");
     if failed > 0 {
         let note = "The old files of the failed lines are still in place. ";
-        return Err(failed_files(failed, count, token.is_some(), note));
+        return Err(failed_files(failed, count, login && token.is_none(), note));
     }
-    tally.problems()
+    tally.problems(&root)
 }
 
 #[cfg(test)]
@@ -545,9 +568,11 @@ mod tests {
         std::fs::create_dir_all(root.join("pub/model")).unwrap();
         std::fs::write(root.join("pub/model/config.json"), b"abc").unwrap();
         // A file with a published SHA-256 is not read: it only has to be
-        // there.
-        std::fs::write(root.join("pub/model/model.safetensors"), b"").unwrap();
-        std::fs::write(root.join("pub/model/old.json"), b"").unwrap();
+        // there with its recorded size. `set_len` makes no data.
+        for (file, bytes) in [("model.safetensors", 3 << 30), ("old.json", 2048)] {
+            let file = std::fs::File::create(root.join("pub/model").join(file)).unwrap();
+            file.set_len(bytes).unwrap();
+        }
         let transfer = |path: &str, bytes: u64, sha256: Option<&str>| {
             Transfer::new("pub/model", "rev1", path, bytes, sha256, &root).unwrap()
         };
@@ -565,7 +590,10 @@ mod tests {
         let lines = |files: &[&str]| {
             let listing = listing(files);
             let changes = update::compare(build, &listing, &root).unwrap();
-            (Status::of(&changes), describe(&changes, &listing, paint))
+            (
+                Status::of(&changes),
+                describe(&changes, &listing, &root, paint),
+            )
         };
 
         let weights = large("model.safetensors", 3 << 30, "aa");
@@ -609,16 +637,22 @@ mod tests {
         assert_eq!(incomplete.0, Status::Incomplete);
         assert_eq!(
             incomplete.1,
-            ["  incomplete: 2 of 3 files not on disk; \
-              run `sea-oracle download` for this build again"]
+            [format!(
+                "  incomplete: 2 of 3 files missing or cut short on disk; \
+                 run `sea-oracle download --dir {}` to fetch them again",
+                root.display()
+            )]
         );
         assert_eq!(both.0, Status::Changed);
         assert_eq!(
             both.1[1..],
             [
                 "    changed  old.json  4 KiB, was 2 KiB",
-                "    missing  2 of 3 files not on disk; \
-                 run `sea-oracle download` for this build again"
+                &format!(
+                    "    missing  2 of 3 files missing or cut short on disk; \
+                     run `sea-oracle download --dir {}` to fetch them again",
+                    root.display()
+                )
             ]
         );
     }
@@ -631,17 +665,20 @@ mod tests {
                 missing,
                 ..Tally::default()
             };
-            tally.problems().map_err(|error| error.to_string())
+            tally
+                .problems(Path::new("/models"))
+                .map_err(|error| error.to_string())
         };
         assert_eq!(problems(0, 0), Ok(()));
         assert_eq!(
             problems(0, 1).unwrap_err(),
-            "1 file not on disk: run `sea-oracle download` for the incomplete builds again"
+            "1 file missing or cut short on disk: run `sea-oracle download --dir /models` to \
+             fetch it again"
         );
         assert_eq!(
             problems(2, 5).unwrap_err(),
-            "2 of the builds could not be checked; 5 files not on disk: \
-             run `sea-oracle download` for the incomplete builds again"
+            "2 of the builds could not be checked; 5 files missing or cut short on disk: \
+             run `sea-oracle download --dir /models` to fetch them again"
         );
     }
 

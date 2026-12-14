@@ -29,8 +29,18 @@ seed       uploads the downloaded builds to other peers by BitTorrent
 
 | Option | Effect |
 |---|---|
-| `--color WHEN` | Colour the output: `auto`, `always` or `never`. `auto` colours on a terminal, unless `NO_COLOR` is set or `TERM` is `dumb`. |
+| `--color WHEN` | Colour the output, also the help and the errors of the command line: `auto`, `always` or `never`. `auto` colours on a terminal, unless `NO_COLOR` is set or `TERM` is `dumb`. |
 | `--help` | Print the options of the command. |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | The command did its work, or found nothing to do. |
+| 1 | The command failed, or found a problem: its last line says which. |
+| 2 | The command line is not valid. |
+| 130 | Ctrl-C stopped the command: at a prompt, on a screen or while it ran. `seed` ends with 0 when Ctrl-C ends a session that seeds, because that is how it ends. |
+| 141 | The program that read the output stopped, as `head` does. The output was cut off, as for any program that `SIGPIPE` ends. |
 
 ## The download location
 

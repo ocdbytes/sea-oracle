@@ -40,7 +40,7 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
 |---|---|
 | `up to date` | Every file is the one on Hugging Face. |
 | `changed` | A file has another content, or the publisher added a file to the build. |
-| `incomplete` | A recorded file is not on disk, for example after a download that did not finish. Run `sea-oracle download` for the build again. |
+| `incomplete` | A recorded file is not on disk with its recorded size, for example after a download that did not finish, also when the repo no longer holds it. Run the `download` command that the message names: it fetches the file at the commit of the record. |
 | `removed upstream` | A file is no longer in the repo. The local copy stays. |
 | `not reachable` | The files of the repo could not be listed, for example because the repo was removed. |
 
@@ -55,8 +55,8 @@ files, or the token is refused. Without a terminal, pass `--yes`.
   the SHA-256, or the Git blob id for a small file without one. An update
   that is interrupted leaves every file either old or new.
 - **Space.** The command stops before it fetches when the location has no
-  room for the largest new file, or when it is on a FAT file system and a
-  new file has 4 GiB or more.
+  room for the new files, each fetched beside the file it replaces, or when
+  it is on a FAT file system and a new file has 4 GiB or more.
 - **One at a time.** Only one `download` or `update` writes to a location.
 - **Fit.** When a changed build has another size, the memory rules of
   `analyse` are applied again, and the report says when it fits worse.
@@ -78,7 +78,7 @@ files, or the token is refused. Without a terminal, pass `--yes`.
 | `--dir PATH` | Location of the downloads. Default: `~/.sea-oracle/models`. |
 | `--disk [NAME]` | The folder `sea-oracle/models` on an attached disk, in place of `--dir`. See [An attached disk](download.md#an-attached-disk). |
 | `--with-hf-token` | Send your Hugging Face token when files are fetched. Gated repos need it. |
-| `--dry-run` | Show what changed and stop. |
+| `--dry-run` | Show what changed and stop. It ends with exit code 1 when the update would stop for the location, as an update would. |
 | `--yes` | Do not ask before the files are replaced. |
 
 Section 13.7 of [`models.md`](../models.md#13-downloading) specifies each step.

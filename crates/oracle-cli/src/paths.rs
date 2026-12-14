@@ -1,12 +1,14 @@
 //! The folders and files that `sea-oracle` uses on this machine.
 //!
-//! Everything lives in one folder, the sea-oracle home. It is `~/.sea-oracle`, or the
-//! folder named by the `SEA_ORACLE_HOME` environment variable.
+//! Everything lives in one folder, the sea-oracle home. It is `~/.sea-oracle`,
+//! or the folder named by the `SEA_ORACLE_HOME` environment variable.
 
 use std::path::{Path, PathBuf};
 
 use oracle_core::hardware::{self, Mount};
+use oracle_core::{popularity, store};
 
+/// Returns the home folder of the user from `HOME`, when it is set.
 fn user_home(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("HOME")
         .filter(|value| !value.is_empty())
@@ -15,22 +17,24 @@ fn user_home(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 
 /// Returns the sea-oracle home, or `None` when no home folder is known.
 ///
-/// `env` returns the value of an environment variable.
+/// `env` returns the value of an environment variable. `SEA_ORACLE_HOME` is
+/// read as `--dir` is: a leading `~` is the home folder, and a relative path
+/// is taken from the current folder.
 pub(crate) fn oracle_home(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("SEA_ORACLE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| expand(&value, &env))
         .or_else(|| Some(user_home(&env)?.join(".sea-oracle")))
 }
 
 /// Returns the file in `home` that holds the builds found by `analyse`.
 pub(crate) fn saved_list(home: &Path) -> PathBuf {
-    home.join("supported.csv")
+    home.join(store::FILE)
 }
 
 /// Returns the file in `home` that holds the likes fetched from Hugging Face.
 pub(crate) fn likes(home: &Path) -> PathBuf {
-    home.join("likes.csv")
+    home.join(popularity::FILE)
 }
 
 /// Returns the file in `home` that holds the location of the last download.
@@ -154,16 +158,20 @@ fn listing(disks: &[Mount]) -> String {
         .collect()
 }
 
-/// Turns a path typed by the user into a path, expanding a leading `~`.
+/// Turns a path typed by the user into an absolute path, expanding a
+/// leading `~`. A relative path is taken from the current folder, so that
+/// the path names the same folder when the program runs from another one.
 pub(crate) fn expand(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {
     let text = text.trim();
     let rest = text
         .strip_prefix("~/")
         .or_else(|| (text == "~").then_some(""));
-    match (rest, user_home(&env)) {
+    let path = match (rest, user_home(&env)) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(text),
-    }
+    };
+    // Without a current folder, the path stays relative.
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 /// Formats a path for display, with the home folder written as `~`.
@@ -195,6 +203,8 @@ mod tests {
             Some(PathBuf::from("/home/u/.sea-oracle"))
         );
         assert_eq!(oracle_home(set), Some(PathBuf::from("/data/oracle")));
+        let tilde = vars(&[("HOME", "/home/u"), ("SEA_ORACLE_HOME", "~/oracle")]);
+        assert_eq!(oracle_home(tilde), Some(PathBuf::from("/home/u/oracle")));
         assert_eq!(oracle_home(vars(&[])), None);
         assert_eq!(saved_list(Path::new("/h")), Path::new("/h/supported.csv"));
         assert_eq!(likes(Path::new("/h")), Path::new("/h/likes.csv"));
@@ -250,7 +260,9 @@ mod tests {
         assert_eq!(expand("~/models", home()), Path::new("/home/u/models"));
         assert_eq!(expand(" ~ ", home()), Path::new("/home/u"));
         assert_eq!(expand("/mnt/disk", home()), Path::new("/mnt/disk"));
-        assert_eq!(expand("~other/x", home()), Path::new("~other/x"));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(expand("~other/x", home()), here.join("~other/x"));
+        assert_eq!(expand("models", home()), here.join("models"));
         assert_eq!(
             display(Path::new("/home/u/.sea-oracle/models"), home()),
             "~/.sea-oracle/models"

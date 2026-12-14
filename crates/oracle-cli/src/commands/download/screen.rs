@@ -4,9 +4,10 @@
 //!
 //! - The header shows the device of the saved list, the download location
 //!   with its free space, the size of the selection and the use case.
-//! - The list shows the builds in three groups, which are the sets that the
-//!   presets select: the essential models that run, the other models that
-//!   run, and the models that do not run.
+//! - The list shows the builds in three groups: the essential models that
+//!   run, the other models that run, and the models that do not run. The
+//!   presets select in the first group, the first two, or all three, one
+//!   build of each model.
 //! - The details describe the build under the cursor: its file, how it
 //!   runs, the model, and what the catalogue records about its publisher.
 //!   The likes are followed by their source: a fetch from Hugging Face with
@@ -20,18 +21,18 @@
 
 use std::io::{self, Write};
 
-use crossterm::cursor::{Hide, MoveTo};
+use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::queue;
 use crossterm::style::Print;
-use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen};
-use crossterm::{execute, queue};
+use crossterm::terminal::{self, Clear, ClearType};
 use oracle_core::Gib;
 use oracle_core::catalogue::Credibility;
-use oracle_core::download::{self, Candidate, Preset, UseCase};
-use oracle_core::fit::Fit;
+use oracle_core::select::{self, Candidate, Preset, UseCase};
 
-use crate::commands::{FULL_SCREEN, clip, plural, restore_terminal, terminal_is};
+use crate::format::{clip, fit_status, plural};
 use crate::style::{Painter, Style};
+use crate::terminal::{enter_full_screen, restore_terminal};
 
 /// The lines above the list: title, location, selection, use case, a rule
 /// and the column heading.
@@ -39,13 +40,16 @@ const HEADER_LINES: usize = 6;
 /// The lines below the list: the title of the details, four lines of
 /// details, a rule and two lines of key help.
 const FOOTER_LINES: usize = 8;
-/// The smallest window in which the screen is drawn.
+/// The fewest columns of a window in which the screen is drawn.
 const MIN_WIDTH: usize = 72;
+/// The fewest rows of a window in which the screen is drawn: the header,
+/// the footer and three rows of the list.
 const MIN_HEIGHT: usize = HEADER_LINES + FOOTER_LINES + 3;
 /// The width of the text before the model of a row, as in ` > [x] `.
 const MARK_WIDTH: usize = 7;
-/// The width of the build column, and the narrowest window that has it.
+/// The width of the build column.
 const BUILD_WIDTH: usize = 22;
+/// The narrowest window that has the build column.
 const BUILD_MIN_WINDOW: usize = 100;
 /// The width of the size column, as in ` 123.4 GiB`.
 const SIZE_WIDTH: usize = 10;
@@ -66,6 +70,7 @@ enum Group {
 }
 
 impl Group {
+    /// Returns the group of `candidate`.
     fn of(candidate: &Candidate<'_>) -> Self {
         match (candidate.is_supported(), candidate.model().is_essential()) {
             (true, true) => Self::Essential,
@@ -74,6 +79,7 @@ impl Group {
         }
     }
 
+    /// Returns the heading of the group.
     fn title(self) -> &'static str {
         match self {
             Self::Essential => "Essential models that run",
@@ -83,6 +89,7 @@ impl Group {
     }
 }
 
+/// One row of the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     /// The heading of a group, with its selected and its listed builds.
@@ -120,6 +127,8 @@ pub(crate) enum Action {
     Accept,
     /// Cancel: the edit of the location, or the whole screen.
     Cancel,
+    /// Stop the command: Ctrl-C, in the list and in the editor.
+    Interrupt,
 }
 
 /// What the screen does after an action.
@@ -131,6 +140,8 @@ pub(crate) enum Flow {
     Download,
     /// Leave the screen without a download.
     Quit,
+    /// Leave the screen and stop the command.
+    Interrupt,
 }
 
 /// What the selection screen shows: the builds, the selection, the cursor
@@ -172,7 +183,7 @@ impl<'a> State<'a> {
         location: &str,
         fetched: Option<&str>,
     ) -> Self {
-        let selected = download::preselect(&candidates, preset, usecase);
+        let selected = select::preselect(&candidates, preset, usecase);
         Self {
             candidates,
             selected,
@@ -255,7 +266,7 @@ impl<'a> State<'a> {
         let count = self.selected.iter().filter(|selected| **selected).count();
         (
             count,
-            download::selected_size(&self.candidates, &self.selected),
+            select::selected_size(&self.candidates, &self.selected),
         )
     }
 
@@ -276,6 +287,7 @@ impl<'a> State<'a> {
                     self.edit = None;
                 }
                 Action::Cancel => self.edit = None,
+                Action::Interrupt => return Flow::Interrupt,
                 _ => {}
             }
             return Flow::Continue;
@@ -296,7 +308,7 @@ impl<'a> State<'a> {
                 }
             }
             Action::Select(preset) => {
-                self.selected = download::preselect(&self.candidates, preset, self.usecase);
+                self.selected = select::preselect(&self.candidates, preset, self.usecase);
             }
             Action::Clear => self.selected.fill(false),
             Action::NextUseCase => {
@@ -317,6 +329,7 @@ impl<'a> State<'a> {
                 }
             }
             Action::Cancel => return Flow::Quit,
+            Action::Interrupt => return Flow::Interrupt,
             Action::Insert(_) | Action::Delete => {}
         }
         self.scroll(page);
@@ -349,6 +362,9 @@ impl<'a> State<'a> {
         } else if line >= self.offset + page {
             self.offset = line + 1 - page;
         }
+        // A window that grew shows the rows above, and no empty rows below
+        // the end of the list. The cursor stays in view.
+        self.offset = self.offset.min(rows.len().saturating_sub(page));
     }
 
     /// Returns the number of rows the list shows in a window of `height`.
@@ -358,7 +374,7 @@ impl<'a> State<'a> {
 
     /// Draws the screen as lines for a window of `width` by `height`.
     pub(crate) fn render(&self, width: usize, height: usize, paint: Painter) -> Vec<String> {
-        if width < MIN_WIDTH || height < MIN_HEIGHT {
+        if !fits(width, height) {
             let leave = if self.is_editing() {
                 "Press Esc, then q to leave."
             } else {
@@ -534,7 +550,7 @@ impl<'a> State<'a> {
             String::new()
         };
         let size = format!("{:.1} GiB", Gib::from_bytes(candidate.bytes() as f64));
-        let (style, status, _) = status(candidate.fit());
+        let (style, status, _) = fit_status(candidate.fit());
         if current {
             let line =
                 format!(" > {mark} {id}{pad}{build}  {size:>SIZE_WIDTH$}  {status:<STATUS_WIDTH$}");
@@ -587,7 +603,7 @@ impl<'a> State<'a> {
         let about_file = format!(" · {} · {files} · {size:.1} GiB", build.format().name());
         let file = clip_left(build.file(), room - about_file.chars().count());
 
-        let (style, _, how) = status(candidate.fit());
+        let (style, _, how) = fit_status(candidate.fit());
         let mut about_run = String::new();
         if let Some(memory) = candidate.memory() {
             about_run.push_str(&format!(" · {memory:.1} GiB in memory"));
@@ -618,7 +634,7 @@ impl<'a> State<'a> {
         let trust_style = match credibility {
             Credibility::High => Style::GREEN,
             Credibility::Medium => Style::YELLOW,
-            _ => Style::RED,
+            Credibility::Low => Style::RED,
         };
         let publisher = if model.is_verified() {
             "publisher is a verified lab"
@@ -694,31 +710,6 @@ fn build_label(candidate: &Candidate<'_>) -> String {
     }
 }
 
-/// Returns how a build runs on the device of the saved list: the colour,
-/// the short text of the list and the text that follows `Runs` in the
-/// details.
-pub(in crate::commands) fn status(fit: Option<Fit>) -> (Style, &'static str, &'static str) {
-    match fit {
-        Some(Fit::Native) => (Style::GREEN, "runs natively", "natively"),
-        Some(Fit::TableOnDisk) => (
-            Style::CYAN,
-            "table on disk",
-            "with the lookup table on disk",
-        ),
-        Some(Fit::SplitWithRam) => (
-            Style::YELLOW,
-            "uses system RAM",
-            "with experts or layers in system RAM",
-        ),
-        Some(Fit::SsdStreaming) => (
-            Style::MAGENTA,
-            "SSD streaming",
-            "with experts streamed from the SSD",
-        ),
-        _ => (Style::DIM, "does not run", "not on the device of this list"),
-    }
-}
-
 /// Shortens `text` to `width` characters from the left, keeping its end.
 ///
 /// The end of a path is the part the user is typing.
@@ -731,13 +722,27 @@ fn clip_left(text: &str, width: usize) -> String {
     format!("…{kept}")
 }
 
+/// Returns true when a window of `width` columns and `height` rows shows
+/// the list.
+fn fits(width: usize, height: usize) -> bool {
+    width >= MIN_WIDTH && height >= MIN_HEIGHT
+}
+
+/// Returns true when `action` may act in a window of `width` columns and
+/// `height` rows. A window that is too small shows no list, so it takes
+/// only the key that its message names: the one that leaves the screen, or
+/// the editor first.
+fn acts(action: Action, width: usize, height: usize) -> bool {
+    fits(width, height) || matches!(action, Action::Cancel | Action::Interrupt)
+}
+
 /// Returns the action of a key, or `None` for a key without one.
 ///
 /// `editing` says whether the user edits the download location, where
 /// letters are text and not commands.
 pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
-        return (key.code == KeyCode::Char('c')).then_some(Action::Cancel);
+        return (key.code == KeyCode::Char('c')).then_some(Action::Interrupt);
     }
     if editing {
         return match key.code {
@@ -768,21 +773,9 @@ pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
     }
 }
 
-/// Puts the terminal into the mode of the screen and restores it when
-/// dropped, also when the program stops with an error.
+/// Restores the terminal when dropped, also when the screen stops with an
+/// error.
 struct Terminal;
-
-impl Terminal {
-    fn enter() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        terminal_is(FULL_SCREEN);
-        // The guard exists before the next step, so that the terminal is
-        // restored when that step fails.
-        let guard = Self;
-        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
-        Ok(guard)
-    }
-}
 
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -808,7 +801,8 @@ pub(crate) fn run(
     problems: impl Fn(&str, &[bool]) -> Vec<String>,
 ) -> io::Result<Flow> {
     state.set_free(free(state.location()));
-    let _terminal = Terminal::enter()?;
+    enter_full_screen()?;
+    let _terminal = Terminal;
     let mut out = io::stdout();
     loop {
         let (width, height) = terminal::size()?;
@@ -829,7 +823,9 @@ pub(crate) fn run(
         if key.kind != KeyEventKind::Press {
             continue;
         }
-        let Some(action) = action(key, state.is_editing()) else {
+        let Some(action) =
+            action(key, state.is_editing()).filter(|action| acts(*action, width, height))
+        else {
             continue;
         };
         let location = state.location().to_owned();
@@ -908,7 +904,7 @@ mod tests {
 
     fn state<'a>(catalogue: &'a Catalogue, saved: &'a SavedList) -> State<'a> {
         State::new(
-            download::candidates(catalogue, saved),
+            select::candidates(catalogue, saved),
             Preset::Essential,
             UseCase::All,
             "Test machine",
@@ -959,6 +955,7 @@ mod tests {
         state.apply(Action::Toggle, 5);
         assert_eq!(state.apply(Action::Accept, 5), Flow::Download);
         assert_eq!(state.apply(Action::Cancel, 5), Flow::Quit);
+        assert_eq!(state.apply(Action::Interrupt, 5), Flow::Interrupt);
     }
 
     #[test]
@@ -1004,6 +1001,12 @@ mod tests {
         // A page of one row has no room for the heading.
         state.apply(Action::First, 1);
         assert_eq!((state.cursor, state.offset), (0, 1));
+        // At the end of the list, a window that grows shows the rows above.
+        state.apply(Action::Last, 2);
+        state.scroll(4);
+        assert_eq!((state.cursor, state.offset), (4, 4));
+        state.scroll(20);
+        assert_eq!(state.offset, 0);
     }
 
     #[test]
@@ -1027,6 +1030,9 @@ mod tests {
         assert_eq!(state.apply(Action::Accept, 5), Flow::Continue);
         assert_eq!(state.location(), "~/models/2");
         assert!(!state.is_editing());
+        // Ctrl-C in the editor stops the command, as in the list.
+        state.apply(Action::EditLocation, 5);
+        assert_eq!(state.apply(Action::Interrupt, 5), Flow::Interrupt);
     }
 
     #[test]
@@ -1163,7 +1169,7 @@ mod tests {
         let catalogue = catalogue().with_popularity(&live.unwrap());
         let saved = saved();
         let mut state = State::new(
-            download::candidates(&catalogue, &saved),
+            select::candidates(&catalogue, &saved),
             Preset::Essential,
             UseCase::All,
             "Test machine",
@@ -1205,6 +1211,17 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_is_too_small_takes_only_the_key_that_leaves() {
+        for action in [Action::Toggle, Action::Accept, Action::Select(Preset::All)] {
+            assert!(acts(action, MIN_WIDTH, MIN_HEIGHT));
+            assert!(!acts(action, MIN_WIDTH - 1, MIN_HEIGHT));
+            assert!(!acts(action, MIN_WIDTH, MIN_HEIGHT - 1));
+        }
+        assert!(acts(Action::Cancel, 10, 5));
+        assert!(acts(Action::Interrupt, 10, 5));
+    }
+
+    #[test]
     fn keys_are_commands_in_the_list_and_text_in_the_location() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert_eq!(action(key(KeyCode::Char(' ')), false), Some(Action::Toggle));
@@ -1216,6 +1233,7 @@ mod tests {
         assert_eq!(action(key(KeyCode::Enter), true), Some(Action::Accept));
         assert_eq!(action(key(KeyCode::Char('x')), false), None);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(action(ctrl_c, true), Some(Action::Cancel));
+        assert_eq!(action(ctrl_c, true), Some(Action::Interrupt));
+        assert_eq!(action(ctrl_c, false), Some(Action::Interrupt));
     }
 }

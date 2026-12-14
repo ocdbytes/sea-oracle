@@ -37,7 +37,8 @@ use crate::csv;
 use crate::fit::{Assessment, Fit};
 use crate::hardware::Hardware;
 
-const FILE: &str = "supported.csv";
+/// The name of the saved list in the sea-oracle home.
+pub const FILE: &str = "supported.csv";
 /// The first line of the file. A list of another version of the program,
 /// which can have another catalogue, is not read.
 const VERSION: &str = concat!(
@@ -57,7 +58,6 @@ const TOLERANCE: f64 = 0.05;
 
 /// The error returned when the saved list cannot be written or read.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum StoreError {
     /// A file or folder operation failed.
     Io {

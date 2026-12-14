@@ -11,10 +11,10 @@
 use std::path::Path;
 
 use oracle_core::download::{self, Check, Transfer};
-use oracle_core::installed::Installed;
+use oracle_core::installed::{self, Installed};
 
-use super::download::{file_size, gib};
-use super::{Result, load_record, plural, with_causes};
+use super::{Result, command_for, load_record};
+use crate::format::{file_size, gib, plural, with_causes};
 use crate::paths;
 use crate::style::{Painter, Style};
 
@@ -70,7 +70,6 @@ fn describe(check: &Check, transfer: &Transfer) -> (Style, String) {
                 transfer.sha256().unwrap_or_default()
             ),
         ),
-        _ => (Style::RED, "failed".to_owned()),
     }
 }
 
@@ -157,16 +156,31 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         tally.failed
     );
     if tally.size_only > 0 {
-        let text = "Size only: the record has no SHA-256 for these files, because their \
-                    download did not finish. Run `sea-oracle download` again to add it.";
+        let text = format!(
+            "Size only: the record has no SHA-256 for these files, because their download \
+             did not finish. Run `{}` to add it.",
+            command_for("download", &root)
+        );
         outln!("{}", paint.paint(Style::DIM, text));
+    }
+    if tally.failed > 0 && installed::is_locked(&root) {
+        // `download` would refuse the location now.
+        return Err(format!(
+            "{} of {} failed the check while another sea-oracle command writes to this \
+             location. Run `{}` again when it ends.",
+            tally.failed,
+            plural(files, "file"),
+            command_for("verify", &root)
+        )
+        .into());
     }
     if tally.failed > 0 {
         return Err(format!(
             "{} of {} failed the check. Delete a file with a wrong size or SHA-256, \
-             then run `sea-oracle download` again to fetch what is missing.",
+             then run `{}` to fetch what is missing.",
             tally.failed,
-            plural(files, "file")
+            plural(files, "file"),
+            command_for("download", &root)
         )
         .into());
     }

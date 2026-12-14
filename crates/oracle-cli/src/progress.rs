@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use oracle_core::download::Progress;
 
-use super::download::file_size;
-use super::{live, plural};
+use crate::format::{file_size, plural};
+use crate::live;
 use crate::style::{Painter, Style};
 
 /// The time span over which the speed is averaged.
@@ -78,7 +78,6 @@ impl Meter {
                 self.clear();
                 outln!("  {}", paint.paint(Style::DIM, "checking the SHA-256"));
             }
-            _ => {}
         }
     }
 
@@ -166,6 +165,7 @@ impl Meter {
         (span >= WARM_UP).then(|| last.1.saturating_sub(first.1) as f64 / span.as_secs_f64())
     }
 
+    /// Draws the line, or gives it to the live screen when one is open.
     fn draw(&mut self) {
         if !self.enabled || self.total == 0 {
             return;

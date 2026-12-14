@@ -14,27 +14,31 @@
 
 pub(super) mod screen;
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::terminal;
 use oracle_core::Gib;
 use oracle_core::catalogue::Catalogue;
-use oracle_core::download::{
-    self, Candidate, Obstacle, Outcome, Preset, Progress, Token, Transfer, UseCase,
-};
+use oracle_core::curl;
+use oracle_core::download::{self, Outcome, Progress, Transfer};
 use oracle_core::hardware::{self, Hardware};
+use oracle_core::hub::{self, Token};
 use oracle_core::installed::{self, Installed};
 use oracle_core::mirror::{self, Mirror};
 use oracle_core::popularity;
+use oracle_core::select::{self, Candidate, Preset, UseCase};
 use oracle_core::store::{Device, SavedList, StoreError};
 
-use super::progress::Meter;
-use super::{RAW, Result, failed_files, live, plural, restore_terminal, terminal_is, with_causes};
-use crate::paths;
+use super::{
+    Result, failed_files, needs_login, not_a_folder, obstacle_text, obtain_token, refusal,
+};
+use crate::format::{file_size, gib, plural, with_causes};
+use crate::progress::Meter;
 use crate::style::{Painter, Style};
+use crate::terminal::{Interrupted, confirm};
+use crate::{live, paths};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
 pub(crate) struct Args {
@@ -59,8 +63,8 @@ pub(crate) struct Args {
 
     /// Send your Hugging Face token, which gated repos need
     ///
-    /// The token is taken from HF_TOKEN or from your Hugging Face login. If
-    /// neither is set, you are asked for it.
+    /// The token is taken from `HF_TOKEN` or from your Hugging Face login.
+    /// If neither is set, you are asked for it.
     #[arg(long)]
     with_hf_token: bool,
 
@@ -96,6 +100,7 @@ pub(crate) struct Args {
 }
 
 impl Args {
+    /// Returns the preset that the options name, or `None` without one.
     fn preset(&self) -> Option<Preset> {
         if self.essential {
             Some(Preset::Essential)
@@ -141,9 +146,17 @@ struct Job<'a> {
     /// The torrent of the repo of the build, when the index lists one with
     /// a seeder. Its file list is known only when the download starts.
     mirror: Option<Mirror>,
+    /// False with `--no-torrent`: no torrent delivers the files.
+    torrent: bool,
 }
 
 impl Job<'_> {
+    /// Returns the size of the files of the build, as the record has them
+    /// after an update, and as the catalogue has them otherwise.
+    fn bytes(&self) -> u64 {
+        self.transfers.iter().map(Transfer::bytes).sum()
+    }
+
     /// Returns the files that are not on disk yet.
     fn missing(&self) -> impl Iterator<Item = &Transfer> {
         self.transfers
@@ -151,18 +164,25 @@ impl Job<'_> {
             .filter(|transfer| !transfer.is_present())
     }
 
+    /// Returns the size of the files that are not on disk yet.
     fn remaining(&self) -> u64 {
         self.missing().map(Transfer::bytes).sum()
     }
 
     /// Returns the bytes that the download still writes into `root` for the
-    /// build: the files that are not on disk, less the partial data and the
-    /// data of a torrent that an earlier run left.
+    /// build: the files that are not on disk, less the partial data and,
+    /// when a torrent can deliver the build, the data of a torrent that an
+    /// earlier run left. A file that comes over HTTPS starts again without
+    /// the data of a torrent.
     fn to_write(&self, root: &Path) -> u64 {
-        let staging = self.staging(root);
+        let staging = (self.torrent && self.asks_index()).then(|| self.staging(root));
         self.transfers
             .iter()
-            .map(|transfer| download::bytes_to_write(transfer, &staging))
+            .map(|transfer| match &staging {
+                Some(staging) => download::bytes_to_write(transfer, staging),
+                None if transfer.is_present() => 0,
+                None => transfer.bytes() - transfer.partial_bytes(),
+            })
             .sum()
     }
 
@@ -189,16 +209,19 @@ impl Job<'_> {
     }
 }
 
+/// The advice of a refusal of the location.
+const OTHER_LOCATION: &str = " Choose another one with --dir or --disk.";
+
 /// What the live screen says about a download that the user stops.
 const STOP_HINT: &str = "Run the same command again to continue a download that was stopped.";
 
 /// Asks the torrent index for the repos of `jobs`, and gives each job the
-/// torrent of its repo.
+/// torrent of its repo. Returns false when the index could not be asked.
 ///
 /// Only the repos that allow a torrent are named to the index. A torrent
 /// without a seeder is not used, because it cannot deliver data. A request
 /// that fails leaves a job without a torrent.
-fn find_mirrors(jobs: &mut [Job<'_>]) {
+fn find_mirrors(jobs: &mut [Job<'_>]) -> bool {
     let asked: Vec<usize> = (0..jobs.len()).filter(|&i| jobs[i].asks_index()).collect();
     let mut repos: Vec<&str> = asked
         .iter()
@@ -206,27 +229,63 @@ fn find_mirrors(jobs: &mut [Job<'_>]) {
         .collect();
     repos.sort_unstable();
     repos.dedup();
-    let found = mirror::lookup(&repos);
+    let Some(found) = mirror::lookup(&repos) else {
+        return false;
+    };
     for i in asked {
         let repo = jobs[i].candidate.model().id();
         jobs[i].mirror = mirror::best(&found, repo)
             .filter(|mirror| mirror.seeders() > 0)
             .cloned();
     }
+    true
 }
 
-/// Returns the jobs of the selected candidates, for downloads into `root`.
-///
-/// A file that `installed` records keeps the commit of the record.
-///
-/// # Errors
-///
-/// Returns an error when a file path of the catalogue is not safe.
+/// Returns why the plan of the builds of `candidates` that `selected` marks
+/// would stop at the location `root`, as sentences. Enter in the selection
+/// screen makes this check, so that the screen stays open with the reason.
+fn plan_problems(
+    candidates: &[Candidate<'_>],
+    selected: &[bool],
+    root: &Path,
+    torrent: bool,
+) -> Vec<String> {
+    let planned = match not_a_folder(root) {
+        Some(problem) => Err(problem.into()),
+        None => Installed::load(root)
+            .map_err(Into::into)
+            .and_then(|installed| jobs(candidates, selected, root, &installed, torrent)),
+    };
+    match planned {
+        Ok(jobs) => job_problems(&jobs, root),
+        Err(error) => {
+            // An error as a sentence: with a capital letter and a full stop.
+            let text = with_causes(&*error);
+            let mut chars = text.chars();
+            let first = chars.next().map(|c| c.to_uppercase().to_string());
+            vec![format!("{}{}.", first.unwrap_or_default(), chars.as_str())]
+        }
+    }
+}
+
+/// Replaces the files of each of `jobs` by those of `installed`, the record
+/// that was read again under the lock: another command may have moved a
+/// file to a newer commit since the plan was made.
+fn reread(jobs: &mut [Job<'_>], installed: &Installed, root: &Path) -> Result<()> {
+    for job in jobs {
+        job.transfers = installed.transfers(job.candidate.model(), job.candidate.build(), root)?;
+    }
+    Ok(())
+}
+
+/// Returns a job for each candidate that `selected` marks, with the files
+/// that [`Installed::transfers`] gives for its build.
 fn jobs<'a>(
     candidates: &[Candidate<'a>],
     selected: &[bool],
     root: &Path,
     installed: &Installed,
+    torrent: bool,
 ) -> Result<Vec<Job<'a>>> {
     candidates
         .iter()
@@ -237,25 +296,10 @@ fn jobs<'a>(
                 candidate: *candidate,
                 transfers: installed.transfers(candidate.model(), candidate.build(), root)?,
                 mirror: None,
+                torrent,
             })
         })
         .collect()
-}
-
-/// Says why a location cannot take the files of a command.
-fn obstacle_text(obstacle: Obstacle) -> String {
-    match obstacle {
-        Obstacle::TooLittleSpace { needed } => format!(
-            "The location has too little free space for {}.",
-            gib(needed)
-        ),
-        Obstacle::FilesTooLarge { count } => format!(
-            "The location is on a FAT file system, which cannot hold a file of 4 GiB or more \
-             ({} of that size to fetch).",
-            plural(count, "file")
-        ),
-        _ => "The location cannot take the files.".to_owned(),
-    }
 }
 
 /// Returns why the location `root` cannot take the files that `jobs` still
@@ -274,61 +318,7 @@ fn job_problems(jobs: &[Job<'_>], root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Checks that the location `root` can take the files that a command is
-/// about to fetch, for `download` and `update`.
-///
-/// `sizes` holds the bytes of each file to fetch, `needed` the space that
-/// they take while they are fetched, and `free` the free space of the
-/// location. A dry run prints what is wrong and goes on.
-///
-/// # Errors
-///
-/// Returns an error, which ends with `advice`, when the files need more
-/// than the free space, or one of them is larger than the largest file of
-/// the file system of the location.
-pub(super) fn check_destination(
-    root: &Path,
-    sizes: &[u64],
-    needed: u64,
-    free: Option<Gib>,
-    advice: &str,
-    dry_run: bool,
-    paint: Painter,
-) -> Result<()> {
-    let limit = hardware::mount_of(root).and_then(|mount| mount.file_limit());
-    let problems: Vec<String> = download::obstacles(sizes, needed, free, limit)
-        .into_iter()
-        .map(obstacle_text)
-        .collect();
-    if problems.is_empty() {
-        return Ok(());
-    }
-    let text = problems.join(" ");
-    if !dry_run {
-        return Err(format!("{text}{advice}").into());
-    }
-    outln!("{}", paint.paint(Style::RED, text));
-    Ok(())
-}
-
-/// Formats a number of bytes as GiB with one decimal.
-pub(super) fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", Gib::from_bytes(bytes as f64))
-}
-
-/// Formats the size of one file in the unit that suits it: KiB, MiB or GiB.
-pub(super) fn file_size(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    let size = bytes as f64;
-    if size < KIB * KIB {
-        format!("{:.0} KiB", (size / KIB).ceil())
-    } else if size < KIB * KIB * KIB {
-        format!("{:.1} MiB", size / (KIB * KIB))
-    } else {
-        gib(bytes)
-    }
-}
-
+/// Formats `age` as a rough time in the past, such as `5 min ago`.
 fn ago(age: Duration) -> String {
     match age.as_secs() {
         0..60 => "just now".to_owned(),
@@ -341,7 +331,7 @@ fn ago(age: Duration) -> String {
 /// Prints the builds that will be downloaded, their size, the device they
 /// were chosen for and the location.
 fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>, paint: Painter) {
-    let total: u64 = jobs.iter().map(|job| job.candidate.bytes()).sum();
+    let total: u64 = jobs.iter().map(Job::bytes).sum();
     let remaining: u64 = jobs.iter().map(|job| job.to_write(root)).sum();
     let label = |text: &str| paint.paint(Style::DIM, format!("{text:<9} "));
     outln!(
@@ -355,7 +345,8 @@ fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>,
     if remaining == 0 {
         outln!("{}every file is already there", label(""));
     } else if remaining != total {
-        outln!("{}{} still to fetch", label(""), gib(remaining));
+        // In the unit that suits it: a few KiB are not "0.0 GiB".
+        outln!("{}{} still to fetch", label(""), file_size(remaining));
     }
     outln!("{}{}", label("For"), device_summary(device));
     let free = free.map_or_else(String::new, |free| format!("  {free:.1} GiB free"));
@@ -384,7 +375,7 @@ fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>,
         outln!("{first}");
         outln!(
             "      {:>10}   {}",
-            gib(job.candidate.bytes()),
+            gib(job.bytes()),
             paint.paint(Style::DIM, format!("{}, {files}", build.file()))
         );
         if model.is_gated() {
@@ -393,7 +384,7 @@ fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>,
                 "      {:>10}   {} {}",
                 "",
                 paint.paint(Style::YELLOW, "request access:"),
-                download::page(model.id())
+                hub::page(model.id())
             );
         }
     }
@@ -411,7 +402,7 @@ fn print_torrent_notice(jobs: &[Job<'_>], upload: bool, dry_run: bool, paint: Pa
     let when = if dry_run {
         "A download asks"
     } else {
-        "The download now asks"
+        "When it starts, the download asks"
     };
     let upload = if upload {
         "While a torrent runs, this machine also uploads to the peers; --no-seed turns that \
@@ -432,7 +423,7 @@ fn print_torrent_notice(jobs: &[Job<'_>], upload: bool, dry_run: bool, paint: Pa
 
 /// Prints the builds of `jobs` that are fetched by torrent, after the index
 /// was asked.
-fn print_torrents(jobs: &[Job<'_>], paint: Painter) {
+fn print_torrents(jobs: &[Job<'_>], answered: bool, paint: Painter) {
     for job in jobs {
         let Some(mirror) = &job.mirror else {
             continue;
@@ -453,96 +444,14 @@ fn print_torrents(jobs: &[Job<'_>], paint: Painter) {
             paint.paint(Style::CYAN, text)
         );
     }
-    if jobs.iter().all(|job| job.mirror.is_none()) {
+    if !answered {
+        let text = "The torrent index could not be asked, so the files come from Hugging Face.";
+        outln!("{}", paint.paint(Style::DIM, text));
+    } else if jobs.iter().all(|job| job.mirror.is_none()) {
         let text = "The index lists no torrent with a seeder for these builds.";
         outln!("{}", paint.paint(Style::DIM, text));
     }
     outln!();
-}
-
-/// Reads a line of text without showing it, for a token.
-///
-/// Returns `None` when the user cancels. When standard input is not a
-/// terminal, the line is read from it as it is.
-fn read_secret(prompt: &str) -> io::Result<Option<String>> {
-    if !io::stdin().is_terminal() {
-        let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
-        return Ok(Some(line));
-    }
-    let mut stderr = io::stderr();
-    write!(stderr, "{prompt}").and_then(|()| stderr.flush())?;
-    terminal::enable_raw_mode()?;
-    terminal_is(RAW);
-    let mut text = String::new();
-    let entered = loop {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::Enter => break Ok(true),
-                KeyCode::Esc => break Ok(false),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    break Ok(false);
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    text.push(c);
-                }
-                KeyCode::Backspace => {
-                    text.pop();
-                }
-                _ => {}
-            },
-            Ok(_) => {}
-            Err(error) => break Err(error),
-        }
-    };
-    restore_terminal();
-    writeln!(stderr)?;
-    Ok(entered?.then_some(text))
-}
-
-/// Finds the Hugging Face token of the user, or asks for it, and checks
-/// that Hugging Face accepts it.
-///
-/// # Errors
-///
-/// Returns an error when no token is given or Hugging Face refuses it.
-pub(super) fn obtain_token(paint: Painter) -> Result<Token> {
-    let read = |path: &Path| std::fs::read_to_string(path).ok();
-    let (token, source) = match Token::detect(paths::env, read) {
-        Some(token) => (token, "Using your Hugging Face login."),
-        None => {
-            outln!("No Hugging Face login was found on this machine.");
-            let text =
-                read_secret("Hugging Face token (not shown): ")?.ok_or("no token was entered")?;
-            let token = Token::new(&text).ok_or("that is not a valid token")?;
-            (token, "Using the token you entered.")
-        }
-    };
-    if !download::token_is_accepted(&token)? {
-        return Err("Hugging Face did not accept the token".into());
-    }
-    outln!("{}", paint.paint(Style::DIM, source));
-    Ok(token)
-}
-
-/// Asks `question` and returns true when the user answers yes. An empty
-/// answer gives `default`.
-///
-/// # Errors
-///
-/// Returns an error when the answer cannot be read.
-pub(super) fn confirm(question: &str, default: bool) -> io::Result<bool> {
-    out!("{question} {} ", if default { "[Y/n]" } else { "[y/N]" });
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(match line.trim() {
-        "" => default,
-        answer => matches!(answer, "y" | "Y" | "yes"),
-    })
 }
 
 /// Builds, each given as its repo id and its name.
@@ -554,9 +463,8 @@ type Builds = Vec<(String, String)>;
 ///
 /// The location of the options is looked at, and without `--dir` and
 /// `--disk` also the location of the last download. The builds come from
-/// the note of the download. A location without a note, as a version
-/// before 0.0.4 left it, gives the builds of its record that lack a file. A
-/// download that the user does not continue is not offered again.
+/// the note of the download. A download that the user does not continue is
+/// not offered again.
 ///
 /// # Errors
 ///
@@ -565,21 +473,21 @@ type Builds = Vec<(String, String)>;
 fn stopped_download(args: &Args, home: &Path) -> Result<Option<(PathBuf, Builds)>> {
     let mut places = vec![args.location.path()?];
     if args.location == paths::Location::default()
-        && let Ok(last) = std::fs::read_to_string(paths::last_location(home))
+        && let Ok(last) = std::fs::read(paths::last_location(home))
     {
-        let last = PathBuf::from(last.trim());
+        // The bytes of the path, as they were written: also a name that is
+        // not UTF-8, or that ends with a space.
+        let last = PathBuf::from(std::ffi::OsString::from_vec(last));
         if !last.as_os_str().is_empty() && !places.contains(&last) {
             places.push(last);
         }
     }
     for place in places {
-        let builds = match download::pending(&place) {
-            Some(builds) => builds,
-            None => Installed::load(&place)
-                .ok()
-                .and_then(|installed| installed.incomplete(&place).ok())
-                .unwrap_or_default(),
-        };
+        // A download that holds the lock runs now, and is not stopped.
+        if installed::is_locked(&place) {
+            continue;
+        }
+        let builds = download::pending(&place).unwrap_or_default();
         if builds.is_empty() {
             continue;
         }
@@ -597,10 +505,18 @@ fn stopped_download(args: &Args, home: &Path) -> Result<Option<(PathBuf, Builds)
         if args.yes || confirm("Continue it?", true)? {
             return Ok(Some((place, builds)));
         }
-        // An empty note: the builds of the record are not offered again.
-        let _ = download::save_pending(&place, &[]);
+        forget_stopped(&place, args.dry_run);
     }
     Ok(None)
+}
+
+/// Writes an empty note into the location `place`, so that its stopped
+/// download is not offered again. A dry run writes nothing.
+fn forget_stopped(place: &Path, dry_run: bool) {
+    // A download that started meanwhile keeps its note.
+    if !dry_run && let Ok(_lock) = installed::lock(place) {
+        let _ = download::save_pending(place, &[]);
+    }
 }
 
 /// Returns, for each candidate, whether it is one of `builds`, each given
@@ -638,6 +554,7 @@ fn failure_lines(failures: Vec<(String, String)>) -> Vec<String> {
         .collect()
 }
 
+/// Returns the name of the file of `transfer`, without its folder.
 fn file_name(transfer: &Transfer) -> String {
     transfer
         .target()
@@ -747,9 +664,9 @@ fn fetch_small(
     (number, total): (usize, usize),
     meter: &mut Meter,
     paint: Painter,
-) -> Result<[usize; 3]> {
+) -> Result<[usize; 4]> {
     if together.is_empty() {
-        return Ok([0; 3]);
+        return Ok([0; 4]);
     }
     let bytes: u64 = together.iter().map(|transfer| transfer.bytes()).sum();
     outln!(
@@ -766,7 +683,7 @@ fn fetch_small(
             meter.received_small(bytes);
         }
     })?;
-    let (mut done, mut there, mut done_bytes) = (0, 0, 0);
+    let (mut done, mut there, mut done_bytes, mut login) = (0, 0, 0, 0);
     let mut errors = Vec::new();
     for (transfer, result) in together.iter().zip(results) {
         match result {
@@ -775,7 +692,10 @@ fn fetch_small(
                 done += 1;
                 done_bytes += transfer.bytes();
             }
-            Err(error) => errors.push((file_name(transfer), with_causes(&error))),
+            Err(error) => {
+                login += usize::from(needs_login(&error));
+                errors.push((file_name(transfer), with_causes(&error)));
+            }
         }
     }
     meter.finish(done_bytes);
@@ -788,7 +708,7 @@ fn fetch_small(
     for line in failure_lines(errors) {
         outln!("  {} {line}", paint.paint(Style::RED, "failed:"));
     }
-    Ok([done, there, failed])
+    Ok([done, there, failed, login])
 }
 
 /// Downloads the files of `jobs` into `root`.
@@ -819,6 +739,8 @@ fn execute(
     let to_fetch: u64 = jobs.iter().map(Job::remaining).sum();
     let mut meter = Meter::new(to_fetch);
     let (mut number, mut fetched, mut present, mut failed) = (0, 0, 0, 0);
+    // Whether Hugging Face refused a file for want of a login.
+    let mut login = false;
     for (position, job) in jobs.iter().enumerate() {
         let (model, build) = (job.candidate.model().id(), job.candidate.build().file());
         live::stage(vec![
@@ -832,8 +754,9 @@ fn execute(
 
         // One small file is fetched like every other file.
         let together = download::small(&job.transfers);
-        let [done, there, refused] =
+        let [done, there, refused, asked] =
             fetch_small(&together, token, (number, total), &mut meter, paint)?;
+        login |= asked > 0;
         number += together.len();
         fetched += done;
         present += there;
@@ -876,6 +799,7 @@ fn execute(
                 Err(error) => {
                     meter.finish(0);
                     failed += 1;
+                    login |= needs_login(&error);
                     let reason = with_causes(&error);
                     outln!("  {} {reason}", paint.paint(Style::RED, "failed:"));
                 }
@@ -896,7 +820,7 @@ fn execute(
         outln!("{}", paint.paint(Style::DIM, text));
     }
     if failed > 0 {
-        return Err(failed_files(failed, total, token.is_some(), ""));
+        return Err(failed_files(failed, total, login && token.is_none(), ""));
     }
     Ok(())
 }
@@ -1044,19 +968,30 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         (None, None) => catalogue_for_the_screen(&home, paint)?,
         _ => (Catalogue::load()?, None),
     };
-    let candidates = download::candidates(&catalogue, &saved);
+    let mut candidates = select::candidates(&catalogue, &saved);
+    // A stopped download continues with its builds, also those that the
+    // saved list no longer holds.
+    if let Some((_, builds)) = &stopped {
+        select::add_builds(&mut candidates, &catalogue, builds);
+    }
     let free = |location: &str| hardware::free_disk(&paths::expand(location, paths::env));
 
     let (selected, confirmed) = match (preset, stopped) {
-        (Some(preset), _) => (
-            download::preselect(&candidates, preset, args.usecase),
-            false,
-        ),
+        (Some(preset), _) => (select::preselect(&candidates, preset, args.usecase), false),
         (None, Some((place, builds))) => {
             let selected = selection_of(&candidates, &builds);
             // Builds that this version no longer has cannot be continued.
+            let left_out = builds.len() - selected.iter().filter(|s| **s).count();
+            if left_out > 0 {
+                outln!(
+                    "{} of it {} not in the catalogue of this version, and {} left out.",
+                    plural(left_out, "build"),
+                    if left_out == 1 { "is" } else { "are" },
+                    if left_out == 1 { "is" } else { "are" },
+                );
+            }
             if !selected.contains(&true) {
-                download::clear_pending(&place);
+                forget_stopped(&place, args.dry_run);
             }
             location = paths::display(&place, paths::env);
             (selected, true)
@@ -1074,14 +1009,18 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
             // that a selection that does not fit stays on the screen.
             let problems = |location: &str, selected: &[bool]| {
                 let root = paths::expand(location, paths::env);
-                Installed::load(&root)
-                    .ok()
-                    .and_then(|installed| jobs(&candidates, selected, &root, &installed).ok())
-                    .map_or_else(Vec::new, |jobs| job_problems(&jobs, &root))
+                plan_problems(&candidates, selected, &root, !args.no_torrent)
             };
-            if screen::run(&mut state, paint, free, problems)? == screen::Flow::Quit {
-                outln!("Nothing was downloaded.");
-                return Ok(());
+            match screen::run(&mut state, paint, free, problems)? {
+                screen::Flow::Quit => {
+                    outln!("Nothing was downloaded.");
+                    return Ok(());
+                }
+                screen::Flow::Interrupt => {
+                    outln!("Nothing was downloaded.");
+                    return Err(Interrupted.into());
+                }
+                _ => {}
             }
             location = state.location().to_owned();
             (state.selected().to_vec(), true)
@@ -1089,14 +1028,19 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     };
 
     let root: PathBuf = paths::expand(&location, paths::env);
-    let jobs = jobs(&candidates, &selected, &root, &Installed::load(&root)?)?;
+    if let Some(problem) = not_a_folder(&root) {
+        return Err(problem.into());
+    }
+    let installed = Installed::load(&root)?;
+    let jobs = jobs(&candidates, &selected, &root, &installed, !args.no_torrent)?;
     if jobs.is_empty() {
         outln!("No build matches. Nothing was downloaded.");
         return Ok(());
     }
     let free_space = hardware::free_disk(&root);
     print_plan(&jobs, saved.device(), &root, free_space, paint);
-    // The index is asked only after this notice and the question. A dry run does not ask it.
+    // The index is asked only after this notice and the question. A dry run
+    // does not ask it.
     if !args.no_torrent {
         print_torrent_notice(&jobs, !args.no_seed, args.dry_run, paint);
     }
@@ -1107,20 +1051,16 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         .map(Transfer::bytes)
         .collect();
     let needed = jobs.iter().map(|job| job.to_write(&root)).sum();
-    let advice = " Choose another one with --dir or --disk.";
-    check_destination(
-        &root,
-        &to_fetch,
-        needed,
-        free_space,
-        advice,
-        args.dry_run,
-        paint,
-    )?;
+    let advice = OTHER_LOCATION;
+    let refused = refusal(&root, &to_fetch, needed, free_space, advice);
+    if let (Some(text), false) = (&refused, args.dry_run) {
+        return Err(text.clone().into());
+    }
     print_gated_notice(&jobs, args.with_hf_token, paint);
     if args.dry_run {
         outln!("Dry run: nothing was downloaded.");
-        return Ok(());
+        // A dry run ends as the real run would: with the refusal.
+        return refused.map_or(Ok(()), |text| Err(text.into()));
     }
     if !confirmed && !args.yes {
         if !io::stdin().is_terminal() {
@@ -1150,30 +1090,62 @@ fn fetch(
     device: &Device,
     paint: Painter,
 ) -> Result<()> {
-    download::check_curl()?;
+    curl::check()?;
     let token = args
         .with_hf_token
         .then(|| obtain_token(paint))
         .transpose()?;
-    // The record is read again under the lock: another command may have changed it.
+    // The record is read again under the lock: another command may have changed
+    // it.
     let _lock = installed::lock(root)?;
     let mut installed = Installed::load(root)?;
+    reread(&mut jobs, &installed, root)?;
     // The builds and the location are noted, so that the next run can offer
     // to continue this download when it is stopped.
     let builds: Vec<(&str, &str)> = jobs
         .iter()
         .map(|job| (job.candidate.model().id(), job.candidate.build().file()))
         .collect();
-    download::save_pending(root, &builds)?;
-    for job in &jobs {
-        download::adopt_old_staging(root, job.candidate.model().id(), &job.transfers);
-    }
-    let _ = std::fs::write(paths::last_location(home), root.display().to_string());
+    // A preset does not look for another stopped download, so its builds
+    // stay noted beside these, and after them.
+    let others = if args.preset().is_some() {
+        other_stopped(root, &builds)
+    } else {
+        Vec::new()
+    };
+    let others: Vec<(&str, &str)> = others
+        .iter()
+        .map(|(m, b)| (m.as_str(), b.as_str()))
+        .collect();
+    download::save_pending(root, &[builds.as_slice(), &others].concat())?;
+    // The root is absolute, so the next run finds it from any folder.
+    let last = root.as_os_str().as_bytes();
+    let _ = oracle_core::write_atomic(&paths::last_location(home), last);
     if !args.no_torrent && jobs.iter().any(Job::asks_index) {
         let text = "Asking the torrent index ...";
         outln!("{}", paint.paint(Style::DIM, text));
-        find_mirrors(&mut jobs);
-        print_torrents(&jobs, paint);
+        let answered = find_mirrors(&mut jobs);
+        print_torrents(&jobs, answered, paint);
+        // The data of a torrent counts only for a build that a torrent
+        // delivers now, so the check of the space is made again.
+        for job in &mut jobs {
+            job.torrent = job.mirror.is_some();
+        }
+        let sizes: Vec<u64> = jobs
+            .iter()
+            .flat_map(Job::missing)
+            .map(Transfer::bytes)
+            .collect();
+        let needed = jobs.iter().map(|job| job.to_write(root)).sum();
+        if let Some(text) = refusal(
+            root,
+            &sizes,
+            needed,
+            hardware::free_disk(root),
+            OTHER_LOCATION,
+        ) {
+            return Err(text.into());
+        }
     }
     // On a terminal, a screen shows the progress until the last file.
     let screen = if args.plain {
@@ -1195,9 +1167,23 @@ fn fetch(
     );
     drop(screen);
     if result.is_ok() {
-        download::clear_pending(root);
+        if others.is_empty() {
+            download::clear_pending(root);
+        } else {
+            download::save_pending(root, &others)?;
+        }
     }
     result
+}
+
+/// Returns the builds of the stopped download noted in the location `root`
+/// that are not among `builds`, each as its repo id and its name.
+fn other_stopped(root: &Path, builds: &[(&str, &str)]) -> Vec<(String, String)> {
+    download::pending(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(model, build)| !builds.contains(&(model.as_str(), build.as_str())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1295,30 +1281,119 @@ mod tests {
         .with_files(&files)
         .unwrap();
         let saved = SavedList::from_assessments(Device::new(&pc(), Gib::new(2.0), true), &[]);
-        let candidates = download::candidates(&catalogue, &saved);
+        let candidates = select::candidates(&catalogue, &saved);
 
         let root = fixtures::temp("jobs");
         std::fs::create_dir_all(root.join("pub/model")).unwrap();
         std::fs::write(root.join("pub/model/here.bin"), b"12345").unwrap();
         let none = Installed::default();
-        let found = jobs(&candidates, &[true], &root, &none).unwrap();
+        let found = jobs(&candidates, &[true], &root, &none, true).unwrap();
         let remaining = found[0].remaining();
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(found[0].transfers.len(), 2);
-        assert_eq!(remaining, 7);
+        assert_eq!((found[0].bytes(), remaining), (12, 7));
         // The root is removed, so both files are still to fetch.
         let sizes: Vec<u64> = found[0].missing().map(Transfer::bytes).collect();
         assert_eq!(sizes, [5, 7]);
         assert!(
-            jobs(&candidates, &[false], &root, &none)
+            jobs(&candidates, &[false], &root, &none, true)
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(gib(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
-        assert_eq!(file_size(1609), "2 KiB");
-        assert_eq!(file_size(5 * 1024 * 1024 / 2), "2.5 MiB");
-        assert_eq!(file_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+    }
+
+    #[test]
+    fn enter_in_the_screen_names_a_location_that_the_plan_refuses() {
+        let catalogue = fixtures::catalogue(
+            "pub/model,f,moe,,high,1,stock,,\n",
+            "pub/model,a.gguf,gguf,1,0,rev\n",
+            "",
+            "",
+        );
+        let saved = SavedList::from_assessments(Device::new(&pc(), Gib::new(2.0), true), &[]);
+        let candidates = select::candidates(&catalogue, &saved);
+        let place = fixtures::temp("plan-problems");
+        std::fs::create_dir_all(&place).unwrap();
+        let fine = plan_problems(&candidates, &[true], &place, true);
+        std::fs::write(place.join("installed.csv"), b"garbage\n").unwrap();
+        let record = plan_problems(&candidates, &[true], &place, true);
+        let file = place.join("installed.csv");
+        let not_a_folder = plan_problems(&candidates, &[true], &file, true);
+        std::fs::remove_dir_all(&place).unwrap();
+
+        assert_eq!(fine, Vec::<String>::new());
+        assert!(
+            record[0].starts_with("The file installed.csv"),
+            "{record:?}"
+        );
+        assert!(
+            not_a_folder[0].contains("is a file and not a folder"),
+            "{not_a_folder:?}"
+        );
+    }
+
+    #[test]
+    fn the_builds_of_another_stopped_download_stay_noted() {
+        let root = fixtures::temp("other-stopped");
+        let none = other_stopped(&root, &[("pub/a", "a.gguf")]);
+        download::save_pending(&root, &[("pub/a", "a.gguf"), ("pub/b", "b.gguf")]).unwrap();
+        let others = other_stopped(&root, &[("pub/a", "a.gguf")]);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(none.is_empty());
+        assert_eq!(others, [("pub/b".to_owned(), "b.gguf".to_owned())]);
+    }
+
+    #[test]
+    fn the_files_of_a_job_follow_the_record_that_is_read_under_the_lock() {
+        let files = format!("{}pub/model,whole repo,a.bin,5,\n", fixtures::FILES);
+        let catalogue = fixtures::catalogue(
+            "pub/model,f,moe,,high,1,stock,,\n",
+            "pub/model,whole repo,gguf,1,0,rev\n",
+            "",
+            "",
+        )
+        .with_files(&files)
+        .unwrap();
+        let saved = SavedList::from_assessments(Device::new(&pc(), Gib::new(2.0), true), &[]);
+        let candidates = select::candidates(&catalogue, &saved);
+        let root = Path::new("/models");
+        let mut found = jobs(&candidates, &[true], root, &Installed::default(), true).unwrap();
+
+        // Meanwhile `update` moved the file to a newer commit.
+        let newer = Transfer::new("pub/model", "newer", "a.bin", 9, Some("ff"), root).unwrap();
+        let mut updated = Installed::default();
+        updated.record("pub/model", "whole repo", &[newer]).unwrap();
+        reread(&mut found, &updated, root).unwrap();
+
+        let file = &found[0].transfers[0];
+        assert_eq!((file.revision(), file.bytes()), ("newer", 9));
+    }
+
+    #[test]
+    fn a_stopped_download_that_is_not_continued_is_not_offered_again() {
+        let home = fixtures::temp("forget-home");
+        let place = fixtures::temp("forget");
+        std::fs::create_dir_all(&place).unwrap();
+        download::save_pending(&place, &[("gone/model", "x.gguf")]).unwrap();
+        let args: Args = parse(&format!("--dir {} --yes", place.display())).unwrap();
+        let offered = || stopped_download(&args, &home).unwrap().is_some();
+
+        // A download that holds the lock runs now, and is not offered.
+        let running = installed::lock(&place).unwrap();
+        let while_running = offered();
+        drop(running);
+        let before = offered();
+        forget_stopped(&place, true);
+        let after_dry_run = offered();
+        forget_stopped(&place, false);
+        let after = offered();
+        std::fs::remove_dir_all(&place).unwrap();
+
+        assert!(!while_running);
+        assert!(before && after_dry_run);
+        assert!(!after);
     }
 
     #[test]
@@ -1330,25 +1405,12 @@ mod tests {
             "",
         );
         let saved = SavedList::from_assessments(Device::new(&pc(), Gib::new(2.0), true), &[]);
-        let candidates = download::candidates(&catalogue, &saved);
+        let candidates = select::candidates(&catalogue, &saved);
         let build = |model: &str, file: &str| (model.to_owned(), file.to_owned());
         // A build that this version no longer has is left out.
         let builds = [build("pub/two", "two.gguf"), build("gone/model", "x.gguf")];
         assert_eq!(selection_of(&candidates, &builds), [false, true]);
         assert_eq!(selection_of(&candidates, &[]), [false, false]);
-    }
-
-    #[test]
-    fn an_obstacle_of_a_location_is_said_in_one_sentence() {
-        assert_eq!(
-            obstacle_text(Obstacle::TooLittleSpace { needed: 8 << 30 }),
-            "The location has too little free space for 8.0 GiB."
-        );
-        assert_eq!(
-            obstacle_text(Obstacle::FilesTooLarge { count: 1 }),
-            "The location is on a FAT file system, which cannot hold a file of 4 GiB or more \
-             (1 file of that size to fetch)."
-        );
     }
 
     #[test]

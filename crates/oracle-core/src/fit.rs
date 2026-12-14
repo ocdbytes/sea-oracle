@@ -5,7 +5,8 @@
 //! build is tried in this order, and the first way that works is its [`Fit`]:
 //!
 //! 1. The whole build is in GPU memory.
-//! 2. The lookup table of the build stays on disk and the rest is in GPU memory.
+//! 2. The lookup table of the build stays on disk and the rest is in GPU
+//!    memory.
 //! 3. GPU memory and system RAM hold the build together.
 //! 4. The engine streams the expert weights from the SSD.
 //!
@@ -34,7 +35,6 @@ pub const DEFAULT_CONTEXT: Gib = Gib::new(2.0);
 
 /// How a build fits into the memory of a machine, from best to worst.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum Fit {
     /// The whole build fits in GPU memory.
     Native,
@@ -343,7 +343,8 @@ mod tests {
         crate::fixtures::catalogue(&models, &rows, ENGINES, SUPPORT)
     }
 
-    /// Returns a PC with a 24 GiB GPU (23 usable) and 32 GiB of RAM (26 usable).
+    /// Returns a PC with a 24 GiB GPU (23 usable) and 32 GiB of RAM (26
+    /// usable).
     fn pc() -> Hardware {
         Hardware::builder()
             .ram(Gib::new(32.0))
@@ -407,7 +408,8 @@ mod tests {
         assert!(assessments[0].engines().is_empty());
         assert!(!assessments[0].is_loadable());
 
-        // A dense GGUF build that is too large is loadable and still does not run.
+        // A dense GGUF build that is too large is loadable and still does not
+        // run.
         let large = catalogue("big", "dense", "gguf", &[(90.0, 0.0)]);
         let assessments = assess(&large, &pc(), DEFAULT_CONTEXT);
         assert_eq!(assessments[0].fit(), Fit::None);
@@ -416,7 +418,8 @@ mod tests {
 
     #[test]
     fn shared_memory_has_no_second_pool() {
-        // 24 GiB shared leaves 16 GiB. A 15 GiB build needs 17 GiB with context.
+        // 24 GiB shared leaves 16 GiB. A 15 GiB build needs 17 GiB with
+        // context.
         let mac = Hardware::builder()
             .ram(Gib::new(24.0))
             .shared(true)
@@ -429,7 +432,8 @@ mod tests {
 
     #[test]
     fn each_fit_reports_its_largest_build() {
-        // 10 and 20 run natively, 31 needs its table on disk, 40 and 45 need RAM.
+        // 10 and 20 run natively, 31 needs its table on disk, 40 and 45 need
+        // RAM.
         let builds = [
             (10.0, 0.0),
             (20.0, 0.0),
@@ -469,7 +473,8 @@ mod tests {
             a.engines().iter().map(|e| e.name().to_owned()).collect()
         };
 
-        // Every engine loads a native build. Only `full` reads the table from disk.
+        // Every engine loads a native build. Only `full` reads the table from
+        // disk.
         let small = catalogue("big", "moe", "gguf", &[(20.0, 0.0), (31.0, 11.0)]);
         let found = assess(&small, &hw, DEFAULT_CONTEXT);
         assert_eq!(names(&found[0]), ["plain", "full", "pc-only"]);
@@ -579,7 +584,8 @@ mod tests {
 
     #[test]
     fn an_engine_that_does_not_run_on_apple_is_not_counted_there() {
-        // `pc-only` is the one engine that streams, and it does not run on a Mac.
+        // `pc-only` is the one engine that streams, and it does not run on a
+        // Mac.
         let catalogue = catalogue("big", "moe", "gguf", &[(90.0, 0.0)]);
         let mac = Hardware::builder()
             .ram(Gib::new(24.0))

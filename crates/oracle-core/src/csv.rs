@@ -25,7 +25,8 @@ impl Record {
     ///
     /// # Errors
     ///
-    /// Returns [`CatalogueError::MissingColumn`] when the file has no such column.
+    /// Returns [`CatalogueError::MissingColumn`] when the file has no such
+    /// column.
     pub(crate) fn text(&self, column: &str) -> Result<&str, CatalogueError> {
         self.fields
             .get(column)

@@ -29,7 +29,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::download;
+use crate::{curl, hub};
 
 /// The address of the index.
 pub const INDEX: &str = "https://pirateface.co";
@@ -50,7 +50,6 @@ pub struct Mirror {
     repo: String,
     /// The repo id that the index lists the torrent under.
     listed: String,
-    infohash: String,
     seeders: u64,
     magnet: String,
 }
@@ -65,11 +64,6 @@ impl Mirror {
     /// not [`Mirror::repo`] for a copy of the repo under another owner.
     pub fn listed_as(&self) -> &str {
         &self.listed
-    }
-
-    /// Returns the info-hash of the torrent, as 40 lower-case hex digits.
-    pub fn infohash(&self) -> &str {
-        &self.infohash
     }
 
     /// Returns the peers that had the whole torrent when the index last
@@ -89,9 +83,9 @@ impl Mirror {
 /// A torrent with a seeder comes before one without. Then the torrent that
 /// is listed under the id of the repo comes before a copy under another
 /// owner. Then the torrent with more seeders comes first.
-// ponytail: only this torrent is tried. Try the next ones too if a build is
-// often missing from the first one.
 pub fn best<'a>(mirrors: &'a [Mirror], repo: &str) -> Option<&'a Mirror> {
+    // ponytail: only this torrent is tried. Try the next ones too if a build
+    // is often missing from the first one.
     mirrors
         .iter()
         .filter(|mirror| mirror.repo == repo)
@@ -113,16 +107,14 @@ fn lists(listed: &str, repo: &str) -> bool {
         )
 }
 
-/// Returns the v1 info-hash of a magnet link, or `None` when it has none of
-/// 40 hex digits. The name of the folder for the data of the torrent is
-/// built from it.
-fn infohash_of(magnet: &str) -> Option<String> {
-    let hash = magnet
-        .strip_prefix("magnet:?")?
-        .split('&')
-        .find_map(|part| part.strip_prefix("xt=urn:btih:"))?
-        .to_ascii_lowercase();
-    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+/// Returns true for a magnet link with a v1 info-hash of 40 hex digits.
+fn is_magnet(magnet: &str) -> bool {
+    let hash = magnet.strip_prefix("magnet:?").and_then(|query| {
+        query
+            .split('&')
+            .find_map(|part| part.strip_prefix("xt=urn:btih:"))
+    });
+    hash.is_some_and(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Reads one line of the answer for `repo`: `LISTED  SIZE  N seeds  MAGNET`.
@@ -133,15 +125,15 @@ fn infohash_of(magnet: &str) -> Option<String> {
 fn mirror_of(line: &str, repo: &str) -> Option<Mirror> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let (&listed, &magnet) = (fields.first()?, fields.last()?);
-    // The name is printed, and a control character could change what the terminal shows.
-    if !lists(listed, repo) || listed.chars().any(char::is_control) {
+    // The name is printed, and a control character could change what the
+    // terminal shows.
+    if !lists(listed, repo) || listed.chars().any(char::is_control) || !is_magnet(magnet) {
         return None;
     }
     let word = fields.iter().position(|field| field.starts_with("seed"))?;
     Some(Mirror {
         repo: repo.to_owned(),
         listed: listed.to_owned(),
-        infohash: infohash_of(magnet)?,
         seeders: fields.get(word.checked_sub(1)?)?.parse().ok()?,
         magnet: magnet.to_owned(),
     })
@@ -161,7 +153,7 @@ fn parse(text: &str, repo: &str) -> Vec<Mirror> {
 /// Returns the search words for a repo: its owner and its name.
 fn words(repo: &str) -> String {
     repo.split('/')
-        .map(download::encode_segment)
+        .map(hub::encode_segment)
         .collect::<Vec<_>>()
         .join("+")
 }
@@ -192,15 +184,21 @@ fn answer_folder() -> Option<PathBuf> {
 /// their names are not sent. The first request that gets no answer ends all
 /// of them, so that an index that cannot be reached costs one time limit,
 /// and not one for each repo. The repos without an answer have no torrent.
-pub fn lookup(repos: &[&str]) -> Vec<Mirror> {
+///
+/// Returns `None` when the index gave no answer at all, so that the caller
+/// does not say that it lists no torrent.
+pub fn lookup(repos: &[&str]) -> Option<Vec<Mirror>> {
+    lookup_at(INDEX, repos)
+}
+
+/// Asks the index at the address `index`, as [`lookup`] does.
+fn lookup_at(index: &str, repos: &[&str]) -> Option<Vec<Mirror>> {
     if repos.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     // Each answer goes to its own file. The requests run at the same time,
     // and their answers would be mixed on one stream.
-    let Some(folder) = answer_folder() else {
-        return Vec::new();
-    };
+    let folder = answer_folder()?;
     let answer = |number: usize| folder.join(number.to_string());
     let mut config = format!(
         "silent\nlocation\nuser-agent = \"sea-oracle\"\nmax-filesize = {MAX_ANSWER}\n\
@@ -208,11 +206,11 @@ pub fn lookup(repos: &[&str]) -> Vec<Mirror> {
          parallel\nparallel-max = {PARALLEL}\nfail-early\n"
     );
     for (number, repo) in repos.iter().enumerate() {
-        let url = format!("{INDEX}/s/{}", words(repo));
-        config.push_str(&download::request(&url, &answer(number)));
+        let url = format!("{index}/s/{}", words(repo));
+        config.push_str(&curl::request(&url, &answer(number)));
     }
     // What `curl` wrote before it ended is read, whatever its exit code.
-    let _ = download::curl_output(&config);
+    let answered = curl::output(&config).is_ok_and(|output| output.status.success());
     let mirrors = repos
         .iter()
         .enumerate()
@@ -220,9 +218,9 @@ pub fn lookup(repos: &[&str]) -> Vec<Mirror> {
             let text = std::fs::read(answer(number)).unwrap_or_default();
             parse(&String::from_utf8_lossy(&text), repo)
         })
-        .collect();
+        .collect::<Vec<_>>();
     let _ = std::fs::remove_dir_all(&folder);
-    mirrors
+    (answered || !mirrors.is_empty()).then_some(mirrors)
 }
 
 #[cfg(test)]
@@ -255,6 +253,15 @@ not found
     }
 
     #[test]
+    fn an_index_that_does_not_answer_is_not_an_index_without_torrents() {
+        // A port where nothing listens refuses the connection at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(lookup_at(&address, &["pub/model"]), None);
+        assert_eq!(lookup_at(&address, &[]), Some(Vec::new()));
+    }
+    #[test]
     fn an_answer_is_read_and_other_lines_are_left_out() {
         // Three lines are torrents of the repo: two under its id, one of
         // them without a size, and a copy under another owner. The others
@@ -264,7 +271,6 @@ not found
         assert_eq!(mirrors.len(), 3);
         let first = &mirrors[0];
         assert_eq!((first.repo(), first.listed_as()), ("pub/one", "pub/one"));
-        assert_eq!(first.infohash(), "4fe4b101834ac0e5a63fbd9ee233a6e191ca6d2e");
         assert_eq!(first.seeders(), 5);
         assert!(first.magnet().starts_with("magnet:?xt=urn:btih:4FE4"));
         let copy = &mirrors[2];
@@ -318,7 +324,7 @@ not found
     #[test]
     fn a_repo_id_gives_the_search_words() {
         assert_eq!(words("pub/one model"), "pub+one%20model");
-        assert!(lookup(&[]).is_empty());
+        assert_eq!(lookup(&[]), Some(Vec::new()));
     }
 
     #[test]

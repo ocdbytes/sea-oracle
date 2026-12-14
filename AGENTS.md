@@ -46,7 +46,10 @@ The code is a Cargo workspace with two crates.
 | `hardware.rs` | Describes and detects a machine and its attached disks |
 | `fit.rs` | Decides which builds the machine can run |
 | `store.rs` | Saves that result, with the device |
-| `download.rs` | Chooses builds, fetches their files and checks them |
+| `select.rs` | Joins the saved builds with the catalogue into the candidates a user picks from |
+| `download.rs` | Fetches the files of builds and checks them |
+| `hub.rs` | The addresses of Hugging Face and the access token |
+| `curl.rs` | Runs `curl`, which makes every HTTP request |
 | `mirror.rs` | Asks the torrent index for the torrents of repos |
 | `torrent.rs` | The BitTorrent client: fetches files of a torrent, seeds files where they are on disk, and keeps the torrent file of a repo. The only file that uses `librqbit`, `tokio` and `anyhow`. |
 | `installed.rs` | The record of the downloaded files of a location |
@@ -57,7 +60,20 @@ The code is a Cargo workspace with two crates.
 file or folder in `src/commands/`, with an `Args` struct that `clap` parses
 and a `run` function. To add a command, add it there, and add one variant to
 `Command` and one arm to the match in `src/commands/mod.rs`. The selection
-screen of `download` is in `src/commands/download/screen.rs`.
+screen of `download` is in `src/commands/download/screen.rs`. What several
+commands share is outside `src/commands/`, or in `src/commands/mod.rs` when
+only commands use it:
+
+| File | Content |
+|---|---|
+| `src/format.rs` | The texts of counts, sizes, errors and fits |
+| `src/terminal.rs` | The state of the terminal, and the prompts |
+| `src/live.rs` | The live screen of `download` and `seed` |
+| `src/progress.rs` | The progress line of a download |
+| `src/paths.rs` | The files of the sea-oracle home and the download location |
+| `src/style.rs` | The colours |
+
+A command does not import from another command.
 
 Rules:
 
@@ -71,10 +87,10 @@ Rules:
 - **Style every piece of output through `Painter`** in `src/style.rs`, so that
   the colour rules apply to it.
 - **Print with `outln!` and `out!`, and not with `println!`,** so that the
-  program ends quietly when its output is piped into a program that stops
-  reading.
+  program ends as `SIGPIPE` ends other programs, quietly and with exit code
+  141, when its output is piped into a program that stops reading.
 - **The live screen.** `download` and `seed` show a screen while they work,
-  in `src/commands/live.rs`. While it is open, `outln!` gives each line to
+  in `src/live.rs`. While it is open, `outln!` gives each line to
   the screen, which prints the lines when it closes. Write nothing to the
   terminal in another way while a screen can be open: ask `live::progress`
   or `live::stage` first, as `Meter` and `seed` do.
@@ -91,8 +107,10 @@ Rules:
   few lines can do.
 - **Files and `curl`.** A file that the program writes again and again goes
   through `write_atomic` in `lib.rs` of the core crate, so that a stopped
-  command leaves the old file. A value in a `curl` config goes through
-  `download::quoted` or `download::request`, and a path from a repo or a
+  command leaves the old file. A `curl` process is started only through
+  `curl::spawn`, so that `curl::stop_all` stops it when a signal ends the
+  program. A value in a `curl` config goes through
+  `curl::quoted` or `curl::request`, and a path from a repo or a
   record through `Transfer::new`, which refuses a path that could leave the
   location or that holds a control character. A command that writes to a
   download location holds `installed::lock` meanwhile, and reads the record
@@ -102,9 +120,9 @@ Rules:
   location is printed only when it holds no control character. The core
   refuses or cleans such a text where it is read: `csv::read`,
   `mirror::parse`, `Transfer::new` and `torrent::failed`.
-- **The terminal.** A screen or a prompt that turns on raw mode calls
-  `commands::terminal_is`, and puts the terminal back with
-  `commands::restore_terminal`. `main` calls the same function for a panic
+- **The terminal.** A screen opens with `terminal::enter_full_screen`, and
+  a prompt that turns on raw mode calls `terminal::terminal_is`. Both put
+  the terminal back with `terminal::restore_terminal`. `main` calls the same function for a panic
   and for SIGTERM and SIGHUP.
 - **A torrent is only a transport.** Data from a torrent gets the name of a
   file only through `download::accept`, which checks the SHA-256 of the

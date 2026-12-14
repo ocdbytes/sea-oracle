@@ -22,8 +22,9 @@ use oracle_core::installed::Seedable;
 use oracle_core::mirror::{self, Mirror};
 use oracle_core::torrent::{self, Seed, Seeding};
 
-use super::download::{file_size, gib};
-use super::{Result, clip, live, load_record, plural};
+use super::{Result, command_for, load_record};
+use crate::format::{clip, file_size, gib, plural};
+use crate::live;
 use crate::paths;
 use crate::style::{Painter, Style};
 
@@ -73,6 +74,23 @@ fn seeds_of(found: &Seedable, root: &Path, paint: Painter) -> Result<(Vec<Seed>,
         );
         outln!("{}", dim(text));
     }
+    if found.small() > 0 {
+        let text = format!(
+            "{} not seeded: none of its files has 32 MiB or more and a SHA-256, which a \
+             torrent needs.",
+            plural(found.small(), "build")
+        );
+        outln!("{}", dim(text));
+    }
+    if found.absent() > 0 {
+        let text = format!(
+            "{} not seeded: no file of 32 MiB or more with a SHA-256 is on disk. \
+             `{}` lists the files that are missing.",
+            plural(found.absent(), "build"),
+            command_for("verify", root)
+        );
+        outln!("{}", dim(text));
+    }
     let mut stored = Vec::new();
     for (repo, _) in found.repos() {
         stored.push(download::torrent_file(root, repo)?);
@@ -85,24 +103,30 @@ fn seeds_of(found: &Seedable, root: &Path, paint: Painter) -> Result<(Vec<Seed>,
         .map(|((repo, _), _)| repo.as_str())
         .collect();
     if !asked.is_empty() {
-        live::stage(vec![format!(
-            "Asking the torrent index about {}",
+        // Said before the index is asked, as `download` does.
+        let text = format!(
+            "Asking the torrent index about {}. The index sees your address.",
             plural(asked.len(), "repo")
-        )]);
+        );
+        outln!("{}", dim(text));
     }
     let listed = mirror::lookup(&asked);
     let mut seeds = Vec::new();
     for ((repo, transfers), stored) in found.repos().iter().zip(stored) {
-        let magnet = mirror::best(&listed, repo).map(Mirror::magnet);
+        let magnet = listed
+            .as_deref()
+            .and_then(|listed| mirror::best(listed, repo))
+            .map(Mirror::magnet);
         let source = match (stored.exists(), magnet) {
             (true, _) => "torrent file of the location",
             (false, Some(_)) => "torrent of the index",
             (false, None) => {
-                outln!(
-                    "  {}  {}",
-                    repo,
-                    dim("the index gave no torrent of this repo".to_owned())
-                );
+                let why = if listed.is_some() {
+                    "the index gave no torrent of this repo"
+                } else {
+                    "the torrent index could not be asked"
+                };
+                outln!("  {}  {}", repo, dim(why.to_owned()));
                 continue;
             }
         };
@@ -124,7 +148,7 @@ fn seeds_of(found: &Seedable, root: &Path, paint: Painter) -> Result<(Vec<Seed>,
 
 /// Prints the last state of a seeding session, and the torrents that were
 /// not seeded. `drawn` is true when a status line was redrawn in place.
-fn report(last: Seeding, drawn: bool, paint: Painter) {
+fn report(last: Seeding, drawn: bool, root: &Path, paint: Painter) {
     if drawn {
         outln!();
     } else {
@@ -141,8 +165,11 @@ fn report(last: Seeding, drawn: bool, paint: Painter) {
     }
     if last.rejected() > 0 {
         let text = format!(
-            "{} not seeded: the files on disk are not the files of the torrent.",
-            plural(last.rejected(), "torrent")
+            "{} not seeded: a file on disk failed the check of the torrent, and a torrent is \
+             seeded only when all of its files on disk pass. `{}` checks the files against \
+             the record.",
+            plural(last.rejected(), "torrent"),
+            command_for("verify", root)
         );
         outln!("{}", paint.paint(Style::YELLOW, text));
     }
@@ -193,7 +220,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
     let terminal = std::io::stdout().is_terminal();
     live::stage(vec!["Checking the files against their torrents".to_owned()]);
     let mut drawn = 0usize;
-    let last = torrent::seed(&seeds, limit, |state| {
+    let last = torrent::seed(&root, &seeds, limit, |state| {
         // An open screen shows the state. Without one, the line is redrawn
         // in place on a terminal, and printed once at the end otherwise.
         let shown = live::stage(vec![
@@ -202,7 +229,8 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
             format!("{} uploaded", file_size(state.uploaded())),
         ]);
         if terminal && !shown {
-            // A line wider than the window would wrap, and each redraw would add a row.
+            // A line wider than the window would wrap, and each redraw would
+            // add a row.
             let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
             let line = clip(
                 &status(state.seeded(), state.peers(), state.uploaded()),
@@ -214,7 +242,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         }
     })?;
     drop(screen);
-    report(last, drawn > 0, paint);
+    report(last, drawn > 0, &root, paint);
     Ok(())
 }
 

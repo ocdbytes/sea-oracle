@@ -33,8 +33,11 @@ use librqbit::{
     ListenerOptions, ManagedTorrent, ManagedTorrentShared, Session, SessionOptions,
     TorrentMetadata,
 };
+use tokio::task::block_in_place;
 
+use crate::Watch;
 use crate::download::{DownloadError, Progress, Transfer};
+use crate::installed::{self, Installed};
 
 /// How long a torrent may deliver no byte before the download of its files
 /// gives up. Peers get the same time to give the file list of a torrent.
@@ -176,40 +179,6 @@ fn indices(torrent: &[u8], files: &[(&str, u64)]) -> Result<Vec<Option<usize>>, 
         .collect())
 }
 
-/// Runs `work`, which reads or writes a file, from an async function.
-fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    tokio::task::block_in_place(work)
-}
-
-/// Notes when a torrent last delivered new data.
-///
-/// The data is counted in bytes that arrived, and not in pieces that are
-/// complete: a slow torrent that still delivers is not stalled.
-#[derive(Debug)]
-struct Watch {
-    most: u64,
-    since: Instant,
-}
-
-impl Watch {
-    fn new(now: Instant) -> Self {
-        Self {
-            most: 0,
-            since: now,
-        }
-    }
-
-    /// Records that `bytes` are done at the time `now`, and returns true
-    /// when no byte was added for [`STALL`].
-    fn is_stalled(&mut self, bytes: u64, now: Instant) -> bool {
-        if bytes > self.most {
-            self.most = bytes;
-            self.since = now;
-        }
-        now.duration_since(self.since) >= STALL
-    }
-}
-
 /// Downloads `files` from the torrent of `magnet` into the folder
 /// `staging`.
 ///
@@ -282,7 +251,7 @@ async fn fetch_in(
         ..AddTorrentOptions::default()
     };
     let handle = add(session, torrent.clone(), options).await?;
-    let mut watch = Watch::new(Instant::now());
+    let mut watch = Watch::new(STALL, Instant::now());
     // The checked bytes that were on disk when the torrent started.
     let mut on_disk = None;
     loop {
@@ -306,7 +275,7 @@ async fn fetch_in(
             // The data on disk is still being checked. That is not a stall
             // however long it takes.
             None => {
-                watch = Watch::new(Instant::now());
+                watch = Watch::new(STALL, Instant::now());
                 false
             }
         };
@@ -328,6 +297,34 @@ pub(crate) fn keep(file: &Path, torrent: &[u8]) {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| crate::write_atomic(file, torrent));
+}
+
+/// Writes the torrent file of `seed` into the location `root`, under the
+/// lock of the location, when its record still holds the files of `seed`
+/// as they were checked.
+///
+/// `update` may have replaced a file meanwhile and removed the torrent
+/// file, which then must not come back. Nothing is written while another
+/// command holds the lock: the next `seed` asks peers again.
+fn keep_recorded(root: &Path, seed: &Seed, torrent: &[u8]) {
+    let Ok(_lock) = installed::lock(root) else {
+        return;
+    };
+    let Ok(record) = Installed::load(root) else {
+        return;
+    };
+    let recorded = |file: &Transfer| {
+        record.files().iter().any(|entry| {
+            entry.bytes() == file.bytes()
+                && entry.sha256() == file.sha256()
+                && entry
+                    .transfer(root)
+                    .is_ok_and(|t| t.target() == file.target())
+        })
+    };
+    if seed.files.iter().all(recorded) {
+        keep(&seed.stored, torrent);
+    }
 }
 
 /// A storage that reads the files of a torrent where they are on disk, and
@@ -413,7 +410,6 @@ impl Seed {
 
 /// The state of a seeding session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Seeding {
     seeded: usize,
     unlisted: usize,
@@ -456,17 +452,19 @@ impl Seeding {
 /// Uploads the files of `seeds` to other peers, until Ctrl-C or until
 /// `limit` has passed.
 ///
-/// The torrent of a seed is read from its torrent file in the location, or
-/// asked from peers when that file is not there. The files are read where
-/// they are, and nothing is written to them. A torrent is seeded only when
-/// its files pass the check of the library. `on_status` is called once a
-/// second while the torrents are seeded.
+/// The torrent of a seed is read from its torrent file in the location
+/// `root`, or asked from peers when that file is not there. The files are
+/// read where they are, and nothing is written to them. A torrent is seeded
+/// only when all of its files that are on disk pass the check of the
+/// library. `on_status` is called once a second while the torrents are
+/// seeded.
 ///
 /// # Errors
 ///
 /// Returns [`DownloadError::Io`] when a file to seed cannot be opened, and
 /// [`DownloadError::Torrent`] when the session cannot start.
 pub fn seed(
+    root: &Path,
     seeds: &[Seed],
     limit: Option<Duration>,
     mut on_status: impl FnMut(Seeding),
@@ -474,7 +472,7 @@ pub fn seed(
     runtime()?.block_on(async {
         // The session writes no file: every torrent has its own storage.
         let session = session(&std::env::temp_dir(), options(true, true)).await?;
-        let result = seed_in(&session, seeds, limit, &mut on_status).await;
+        let result = seed_in(&session, root, seeds, limit, &mut on_status).await;
         session.stop().await;
         result
     })
@@ -502,11 +500,12 @@ async fn start(
     let mut files = HashMap::new();
     for (index, file) in found.into_iter().zip(&seed.files) {
         if let Some(index) = index {
-            let opened =
-                blocking(|| File::open(file.target())).map_err(|source| DownloadError::Io {
+            let opened = block_in_place(|| File::open(file.target())).map_err(|source| {
+                DownloadError::Io {
                     path: file.target().to_owned(),
                     source,
-                })?;
+                }
+            })?;
             files.insert(index, opened);
         }
     }
@@ -539,6 +538,7 @@ async fn start(
 /// Does the work of [`seed`] in a session that is running.
 async fn seed_in(
     session: &Arc<Session>,
+    root: &Path,
     seeds: &[Seed],
     limit: Option<Duration>,
     on_status: &mut impl FnMut(Seeding),
@@ -551,7 +551,7 @@ async fn seed_in(
             let magnet = seed
                 .magnet
                 .clone()
-                .filter(|_| !blocking(|| seed.stored.exists()))?;
+                .filter(|_| !block_in_place(|| seed.stored.exists()))?;
             let session = Arc::clone(session);
             Some(tokio::spawn(async move {
                 listed(&session, &magnet, Vec::new()).await
@@ -570,7 +570,7 @@ async fn seed_in(
                     continue;
                 }
             },
-            None => match blocking(|| std::fs::read(&seed.stored)) {
+            None => match block_in_place(|| std::fs::read(&seed.stored)) {
                 Ok(torrent) => (torrent, Vec::new()),
                 Err(_) => {
                     state.unlisted += 1;
@@ -581,7 +581,7 @@ async fn seed_in(
         match start(session, seed, &torrent, peers).await? {
             Some(handle) => {
                 if from_peers {
-                    blocking(|| keep(&seed.stored, &torrent));
+                    block_in_place(|| keep_recorded(root, seed, &torrent));
                 }
                 handles.push(handle);
                 state.seeded += 1;
@@ -664,6 +664,33 @@ mod tests {
         options
     }
 
+    #[test]
+    fn a_torrent_file_is_kept_only_for_the_files_that_the_record_still_holds() {
+        let root = crate::fixtures::temp("keep-recorded");
+        let file = Transfer::new("pub/model", "rev", "a.bin", 3, Some("aa"), &root).unwrap();
+        let mut record = Installed::default();
+        record
+            .record("pub/model", "a.bin", std::slice::from_ref(&file))
+            .unwrap();
+        record.save(&root).unwrap();
+        let stored = root.join("pub/model.torrent");
+        let seed = Seed::new(stored.clone(), None, &[&file]);
+
+        keep_recorded(&root, &seed, b"torrent");
+        let kept = stored.exists();
+        std::fs::remove_file(&stored).unwrap();
+        // `update` replaced the file: the record has another SHA-256.
+        let newer = Transfer::new("pub/model", "rev2", "a.bin", 3, Some("bb"), &root).unwrap();
+        record.record("pub/model", "a.bin", &[newer]).unwrap();
+        record.save(&root).unwrap();
+        keep_recorded(&root, &seed, b"torrent");
+        let stale = stored.exists();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(kept);
+        assert!(!stale);
+    }
+
     /// Writes the files `a.bin` and `sub/b.bin` of the repo `pub/model` into
     /// the location `root`, and returns their transfers.
     fn location(root: &Path, a: &[u8], b: &[u8]) -> Vec<Transfer> {
@@ -718,7 +745,7 @@ mod tests {
             let state_folder = root.join("state");
             let refusing = session(&state_folder, local(true, true)).await.unwrap();
             let seeds = [seed_of(&bad, &bad_transfers)];
-            let state = seed_in(&refusing, &seeds, Some(Duration::ZERO), &mut |_| {})
+            let state = seed_in(&refusing, &bad, &seeds, Some(Duration::ZERO), &mut |_| {})
                 .await
                 .unwrap();
             refusing.stop().await;
@@ -730,7 +757,7 @@ mod tests {
             // The right files are seeded, with no peer asked for the list.
             let seeder = session(&state_folder, local(true, true)).await.unwrap();
             let seeds = [seed_of(&good, &transfers)];
-            let state = seed_in(&seeder, &seeds, Some(Duration::ZERO), &mut |_| {})
+            let state = seed_in(&seeder, &good, &seeds, Some(Duration::ZERO), &mut |_| {})
                 .await
                 .unwrap();
             assert_eq!(
@@ -769,7 +796,7 @@ mod tests {
             // The file list that the peer gave works as the torrent file.
             keep(&good.join("pub/model.torrent"), &from_peer);
             let again = session(&state_folder, local(true, true)).await.unwrap();
-            let state = seed_in(&again, &seeds, Some(Duration::ZERO), &mut |_| {})
+            let state = seed_in(&again, &good, &seeds, Some(Duration::ZERO), &mut |_| {})
                 .await
                 .unwrap();
             again.stop().await;
@@ -812,18 +839,5 @@ mod tests {
         keep(&taken, b"third");
         assert!(taken.is_dir() && !root.join("pub/taken.torrent.part").exists());
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn a_torrent_stalls_when_no_byte_arrives_for_the_limit() {
-        let start = Instant::now();
-        let mut watch = Watch::new(start);
-        assert!(!watch.is_stalled(0, start + Duration::from_secs(29)));
-        // New data starts the time again.
-        assert!(!watch.is_stalled(10, start + Duration::from_secs(29)));
-        assert!(!watch.is_stalled(10, start + Duration::from_secs(58)));
-        assert!(watch.is_stalled(10, start + Duration::from_secs(59)));
-        // Fewer bytes than before are not new data.
-        assert!(watch.is_stalled(5, start + Duration::from_secs(60)));
     }
 }

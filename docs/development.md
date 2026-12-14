@@ -4,9 +4,11 @@
 
 ```text
 crates/oracle-core   The logic: catalogue, hardware and attached disks, fit rules,
-                     saved list, downloads, record of downloads, updates, current
-                     likes, torrent mirrors, the BitTorrent client
+                     saved list, selection, downloads, Hugging Face and curl,
+                     record of downloads, updates, current likes, torrent
+                     mirrors, the BitTorrent client
 crates/oracle-cli    The `sea-oracle` binary, with one file or folder per command
+                     in src/commands/ and the shared parts beside it
 data/                The catalogue: five CSV files
 tools/               builds.py and gguf.py regenerate data/builds.csv and data/files.csv;
                      package.sh packs the program for a release
@@ -87,8 +89,8 @@ new version tag from `git ls-remote https://github.com/actions/checkout`.
 pushed. The tag must be the version in `Cargo.toml` with a `v` before it:
 
 ```sh
-git tag v0.0.5
-git push origin v0.0.5
+git tag v0.0.6
+git push origin v0.0.6
 ```
 
 The workflow runs the test workflow, builds the program for the four platforms

@@ -5,7 +5,7 @@
 | `~/.local/bin/sea-oracle` | The program, put there by `install.sh` |
 | `~/.sea-oracle/supported.csv` | The builds that run here and the device they were found for, written by `analyse` |
 | `~/.sea-oracle/likes.csv` | The likes and download counts that `download` last fetched from Hugging Face |
-| `~/.sea-oracle/last-location` | The location of your last download, so that `download` can offer to continue it |
+| `~/.sea-oracle/last-location` | The location of your last download, as an absolute path, so that `download` can offer to continue it from any folder |
 | `~/.sea-oracle/models/` | The default download location |
 | `sea-oracle/models/` on an attached disk | The download location of `--disk` |
 | `installed.csv` in a download location | The record of the files that `download` and `update` put there, each with its commit, size and SHA-256 |
@@ -16,7 +16,8 @@
 | A file ending in `.part` | Data that is not complete yet: a file that is being downloaded, or one of the files above while it is written. The file gets its name when it is complete, and the next run continues or replaces what a stopped command left. |
 
 Set the environment variable `SEA_ORACLE_HOME` to use another folder than
-`~/.sea-oracle`.
+`~/.sea-oracle`. A leading `~` is your home folder, and a relative path is
+taken from the current folder, as for `--dir`.
 
 The formats are specified in [`models.md`](../models.md#13-downloading):
 `supported.csv` in section 13.1, `installed.csv` in section 13.5,

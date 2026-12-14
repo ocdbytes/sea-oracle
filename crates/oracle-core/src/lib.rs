@@ -1,7 +1,7 @@
 //! Core logic of `sea-oracle`.
 //!
 //! The crate answers two questions: which models of a catalogue can a given
-//! machine run, and how are their files fetched. It has ten parts:
+//! machine run, and how are their files fetched. It has these parts:
 //!
 //! - [`catalogue`] holds the models, their downloadable builds, the files of
 //!   each build, the inference engines and the files each engine loads. The
@@ -11,8 +11,12 @@
 //! - [`fit`] applies the memory rules and returns the [`fit::Assessment`]s of
 //!   every model.
 //! - [`store`] saves the builds that run on a machine, and reads them back.
-//! - [`download`] chooses builds, fetches their files from Hugging Face or
-//!   from a torrent, and checks them.
+//! - [`select`] joins those builds with the catalogue into the candidates
+//!   that a user picks from.
+//! - [`download`] fetches the files of builds from Hugging Face or from a
+//!   torrent, and checks them.
+//! - [`hub`] holds the addresses of Hugging Face and the access token.
+//! - [`curl`] runs `curl`, which makes every HTTP request.
 //! - [`mirror`] asks the torrent index for the torrents of repos.
 //! - [`torrent`] is the BitTorrent client: it fetches the files of a torrent
 //!   and seeds files where they are on disk.
@@ -33,12 +37,15 @@
 
 pub mod catalogue;
 mod csv;
+pub mod curl;
 pub mod download;
 pub mod fit;
 pub mod hardware;
+pub mod hub;
 pub mod installed;
 pub mod mirror;
 pub mod popularity;
+pub mod select;
 pub mod store;
 pub mod torrent;
 mod units;
@@ -57,11 +64,11 @@ pub use units::{Gib, ParseGibError};
 ///
 /// Returns the error of the operating system. The second file is then
 /// removed.
-pub(crate) fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    // Synced before the rename: after a power cut the name must not stand for an empty file.
+    let part = part_of(path);
+    // Synced before the rename: after a power cut the name must not stand for
+    // an empty file.
     let written = std::fs::File::create(&part)
         .and_then(|mut file| file.write_all(data).and_then(|()| file.sync_all()))
         .and_then(|()| std::fs::rename(&part, path));
@@ -71,15 +78,70 @@ pub(crate) fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Resu
     written
 }
 
-#[cfg(test)]
-pub(crate) mod fixtures {
-    pub(crate) const MODELS: &str =
-        "model,family,arch,essential,credibility,likes,category,notes,one_build_file\n";
-    pub(crate) const BUILDS: &str = "model,build_file,format,build_gib,table_gib,revision\n";
-    pub(crate) const FILES: &str = "model,build_file,path,bytes,sha256\n";
-    pub(crate) const SUPPORT: &str = "engine,family,formats,publishers,apple,cpu_only,methods\n";
+/// Returns the file beside `path` that holds its data until the data is
+/// complete: the name of `path` with `.part` after it.
+pub(crate) fn part_of(path: &std::path::Path) -> std::path::PathBuf {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    part.into()
+}
 
-    pub(crate) fn catalogue(
+/// Notes when a transfer last delivered new data.
+///
+/// The data is counted in bytes that arrived, and not in pieces or files
+/// that are complete: a slow transfer that still delivers is not stalled.
+#[derive(Debug)]
+pub(crate) struct Watch {
+    limit: std::time::Duration,
+    most: u64,
+    since: std::time::Instant,
+}
+
+impl Watch {
+    /// Starts to watch at the time `now`. The transfer stalls when no byte
+    /// arrives for `limit`.
+    pub(crate) fn new(limit: std::time::Duration, now: std::time::Instant) -> Self {
+        Self {
+            limit,
+            most: 0,
+            since: now,
+        }
+    }
+
+    /// Records that `bytes` are done at the time `now`, and returns true
+    /// when no byte was added for the limit.
+    pub(crate) fn is_stalled(&mut self, bytes: u64, now: std::time::Instant) -> bool {
+        if bytes > self.most {
+            self.most = bytes;
+            self.since = now;
+        }
+        now.duration_since(self.since) >= self.limit
+    }
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+#[doc(hidden)]
+pub mod fixtures {
+    //! Test data for the tests of this crate and, through the feature
+    //! `fixtures`, of `oracle-cli`.
+
+    /// The header of `data/models.csv`.
+    pub const MODELS: &str =
+        "model,family,arch,essential,credibility,likes,category,notes,one_build_file\n";
+    /// The header of `data/builds.csv`.
+    pub const BUILDS: &str = "model,build_file,format,build_gib,table_gib,revision\n";
+    /// The header of `data/files.csv`.
+    pub const FILES: &str = "model,build_file,path,bytes,sha256\n";
+    /// The header of `data/support.csv`.
+    pub const SUPPORT: &str = "engine,family,formats,publishers,apple,cpu_only,methods\n";
+
+    /// Returns the catalogue of the rows of the four files, each given
+    /// without its header.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the rows are not a catalogue.
+    pub fn catalogue(
         models: &str,
         builds: &str,
         engines: &str,
@@ -94,7 +156,9 @@ pub(crate) mod fixtures {
         .unwrap()
     }
 
-    pub(crate) fn temp(name: &str) -> std::path::PathBuf {
+    /// Returns a folder for the test `name` in the folder for temporary
+    /// files.
+    pub fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("oracle-{name}-{}", std::process::id()))
     }
 }
@@ -130,5 +194,19 @@ mod tests {
         assert_eq!(replaced, (b"second".to_vec(), false));
         assert!(refused.is_err() && missing.is_err());
         assert_eq!(left, (true, false));
+    }
+
+    #[test]
+    fn a_transfer_stalls_when_no_byte_arrives_for_the_limit() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut watch = Watch::new(Duration::from_secs(30), start);
+        assert!(!watch.is_stalled(0, start + Duration::from_secs(29)));
+        // New data starts the time again.
+        assert!(!watch.is_stalled(10, start + Duration::from_secs(29)));
+        assert!(!watch.is_stalled(10, start + Duration::from_secs(58)));
+        assert!(watch.is_stalled(10, start + Duration::from_secs(59)));
+        // Fewer bytes than before are not new data.
+        assert!(watch.is_stalled(5, start + Duration::from_secs(60)));
     }
 }

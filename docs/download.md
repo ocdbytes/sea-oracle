@@ -60,7 +60,7 @@ numbers never decide which files are downloaded or which SHA-256 is accepted.
 | `--disk [NAME]` | Download to the folder `sea-oracle/models` on an attached disk, in place of `--dir`. See [An attached disk](#an-attached-disk). |
 | `--with-hf-token` | Send your Hugging Face token. Gated repos need it. |
 | `--any-device` | Download also when the saved list was made for another device. |
-| `--dry-run` | Show what would be downloaded and stop. The torrent index is not asked. |
+| `--dry-run` | Show what would be downloaded and stop. It writes nothing, also not the note of a stopped download. The torrent index is not asked. It ends with exit code 1 when the download would stop for the location, as a download would. |
 | `--yes` | Do not ask before the download starts. |
 | `--no-torrent` | Fetch every file from Hugging Face, and use no torrent. |
 | `--no-seed` | Do not upload to other peers while a torrent downloads. |
@@ -75,12 +75,14 @@ numbers never decide which files are downloaded or which SHA-256 is accepted.
   of the catalogue. Data with another SHA-256 is removed and reported.
 - **Stop and continue.** You can stop a download at any time. Run
   `sea-oracle download` again: it names the builds of the stopped download
-  and asks `Continue it? [Y/n]`. With yes it continues them without the
-  selection screen; complete files are skipped and partial files are
-  continued. Pass `--dir` or `--disk` when the download did not go to the
-  default location or to the location of your last download.
-- **A download stopped by a version before 0.0.4** is offered too, with the
-  builds that had started. Select the builds that had not started again.
+  and asks `Continue it? [Y/n]`. A download into that location that still
+  runs is not offered. With yes it continues them without the
+  selection screen, also when you ran `analyse` again since; complete files
+  are skipped and partial files are continued. With no, it is not offered
+  again. Pass `--dir` or `--disk` when the download did not go to the
+  default location or to the location of your last download. A build that
+  this version's catalogue no longer has is left out, and the command says
+  so.
 - **Space.** The command stops before it fetches when the location has too
   little free space for what is still to fetch, or when it is on a FAT file
   system and a file has 4 GiB or more.

@@ -32,6 +32,10 @@ Next step: download the models
   sea-oracle download --supported   every model that runs
 ```
 
+The list is saved before the report is printed. When it cannot be saved, the
+report is printed and the command then ends with exit code 1, because
+`download` would use an older list.
+
 `*` marks a model that the catalogue flags as essential. The names in brackets
 are the engines whose documentation says they load that build. A model can be
 in more than one group: with a smaller build that runs natively, and with a
@@ -49,9 +53,9 @@ other programs.
 | Option | Effect |
 |---|---|
 | `--ram GIB`, `--vram GIB`, `--free-disk GIB` | Replace a detected value. Use them to describe another machine. |
-| `--shared` | CPU and GPU share one memory pool. This is the default on Apple Silicon. |
+| `--shared` | CPU and GPU share one memory pool. This is the default on Apple Silicon. It cannot be combined with `--vram`, because shared memory has no separate GPU memory. |
 | `--reserve GIB` | System memory left to the operating system. Default: 8 on shared memory, 6 otherwise. |
-| `--gpu-reserve GIB` | GPU memory left to the driver and the desktop. Default: 1.5 for a card of up to 16 GiB, 1 for a larger card. Not used on shared memory. |
+| `--gpu-reserve GIB` | GPU memory left to the driver and the desktop. Default: 1.5 for each card of up to 16 GiB, and 1 for each larger card. Not used on shared memory. |
 | `--context GIB` | Memory kept for the context cache. Default: 2, which suits 32K tokens. |
 | `--all` | Also list the models that do not run, with the reason. |
 

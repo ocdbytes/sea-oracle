@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Makes the test data of the crate public, for the tests of oracle-cli.
+fixtures = []
+
 [dependencies]
 anyhow = "1"
 # `rust-tls` builds for the static Linux targets. `disable-upload` adds

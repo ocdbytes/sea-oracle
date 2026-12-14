@@ -116,41 +116,6 @@ build_from_source() {
     cp "${CARGO_TARGET_DIR:-target}/release/sea-oracle" "$1/sea-oracle"
 }
 
-# Prints the anchor of sea-oracle. The part from the waterline down is cyan
-# on a terminal, unless NO_COLOR is set or TERM is dumb. These are the colour
-# rules of the program.
-print_anchor() {
-    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
-        cyan="$(printf '\033[36m')"
-        plain="$(printf '\033[0m')"
-    else
-        cyan=""
-        plain=""
-    fi
-    cat <<'ANCHOR'
-          .--.
-         (    )
-          `--'
-   O=======[]=======O
-           ||
-ANCHOR
-    printf '%s' "$cyan"
-    cat <<'ANCHOR'
-~~~~~~~~~~~||~~~~~~~~~~~
-           ||
-   _       ||       _
-  / \      ||      / \
- /   \     ||     /   \
-/_   _\    ||    /_   _\
-  \  \     ||     /  /
-   \  `.   ||   .'  /
-    `.  `-.||.-'  .'
-      `-.  \/  .-'
-         `-..-'
-ANCHOR
-    printf '%s' "$plain"
-}
-
 from_source=no
 case "${1:-}" in
 "") ;;
@@ -196,5 +161,3 @@ case ":$PATH:" in
     ;;
 esac
 
-echo
-print_anchor

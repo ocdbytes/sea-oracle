@@ -17,8 +17,10 @@ the data:
   list. When the files on disk pass the check, it writes the torrent file,
   so the next start needs neither.
 
-It seeds a file when the torrent holds it and the file passes the check of
-the torrent. It reads your files where they are, and writes nothing to them.
+It seeds the files of a torrent when the torrent holds them and all of them
+pass the check of the torrent: one file that fails keeps the whole torrent
+from being seeded. It reads your files where they are, and writes nothing to
+them.
 
 ```text
 Location  ~/.sea-oracle/models
@@ -39,6 +41,10 @@ uploaded, and the lines above.
 | `q` or Ctrl-C | Stop seeding. |
 | `d` | Detach: close the screen and go on seeding. The state is then shown on one line, as with `--plain`, and Ctrl-C stops the command. |
 
+Stopping a session that seeds ends the command with exit code 0: that is how
+it ends. Stopped while it still checks the files or waits for file lists, it
+ends with exit code 130, as `download` does.
+
 There is no screen with `--plain`, when the output or the input is not a
 terminal, when `TERM` is `dumb`, and in a window of less than 50 columns or
 14 rows. To seed after the terminal is closed, start the command in `tmux`
@@ -49,8 +55,9 @@ or with `nohup`.
 - The large files of a build: those of 32 MiB or more, which have a SHA-256
   from Hugging Face.
 - Only repos with the licence Apache-2.0 or MIT, and never a gated repo.
-- Only a file that the torrent of its repo holds, with the same path and
-  size, and that passes the check of the torrent.
+- Only the files that the torrent of their repo holds, with the same path
+  and size, when all of them pass the check of the torrent.
+- Only a file of 32 MiB or more with a SHA-256, that is on disk.
 - A repo without a torrent file in the location needs a peer online, which
   gives the file list. Without one in 30 seconds, the repo is not seeded.
 
@@ -80,8 +87,9 @@ The command says at its end which torrents were not seeded, and why.
   location, a disk that moves to another machine can be seeded from there.
 - **A torrent file that no longer fits.** `update` removes the torrent file
   of a repo when it replaces a large file of it. In any other case where
-  the command says that the files on disk are not the files of the torrent,
-  delete `publisher/model.torrent` to make the next start ask the index.
+  the command says that a file on disk failed the check of the torrent, run
+  `sea-oracle verify`: when every file passes it, delete
+  `publisher/model.torrent` to make the next start ask the index.
 
 Section 13.11 of [`models.md`](../models.md#13-downloading) specifies the
 torrent rules.

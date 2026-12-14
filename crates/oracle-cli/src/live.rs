@@ -25,16 +25,17 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use crossterm::cursor::{Hide, MoveTo};
+use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::queue;
 use crossterm::style::Print;
-use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen};
-use crossterm::{execute, queue};
+use crossterm::terminal::{self, Clear, ClearType};
 
-use super::{FULL_SCREEN, clip, restore_terminal, terminal_is};
+use crate::format::{clip, clip_middle};
 use crate::style::{Painter, Style};
+use crate::terminal::{enter_full_screen, restore_terminal};
 
-/// The logo: an anchor, as `install.sh` and the README show it.
+/// The logo: an anchor, as the README shows it.
 const LOGO: [&str; 16] = [
     r"          .--.",
     r"         (    )",
@@ -62,8 +63,9 @@ const GAP: usize = 3;
 const LOGO_COLUMNS: usize = 72;
 /// The rows under the upper part: two rules, the keys and three log lines.
 const LOWER_ROWS: usize = 6;
-/// The smallest window that gets a screen.
+/// The fewest columns of a window that gets a screen.
 const MIN_COLUMNS: usize = 50;
+/// The fewest rows of a window that gets a screen.
 const MIN_ROWS: usize = 14;
 /// The most cells of the progress bar.
 const BAR: usize = 40;
@@ -100,6 +102,7 @@ struct Screen {
 /// its screen.
 static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
 
+/// Locks the open screen.
 fn screen() -> MutexGuard<'static, Option<Screen>> {
     // A thread that stopped while it drew leaves a state that can be used.
     SCREEN.lock().unwrap_or_else(PoisonError::into_inner)
@@ -137,12 +140,7 @@ pub(crate) fn start(title: &str, info: Vec<String>, hint: &str, paint: Painter) 
     if usize::from(columns) < MIN_COLUMNS || usize::from(rows) < MIN_ROWS {
         return None;
     }
-    terminal::enable_raw_mode().ok()?;
-    terminal_is(FULL_SCREEN);
-    if execute!(io::stdout(), EnterAlternateScreen, Hide).is_err() {
-        restore_terminal();
-        return None;
-    }
+    enter_full_screen().ok()?;
     let mut opened = Screen {
         paint,
         title: title.to_owned(),
@@ -311,7 +309,8 @@ fn stop() {
     let _ = writeln!(out, "{}", text.trim_end());
     let _ = out.flush();
     drop(open);
-    // `kill` is built into the shell. A program of that name is not on every system.
+    // `kill` is built into the shell. A program of that name is not on every
+    // system.
     let kill = Command::new("sh").args(["-c", "kill -INT 0"]).status();
     if kill.is_ok() {
         std::thread::sleep(GRACE);
@@ -368,10 +367,11 @@ impl Screen {
     fn summary(&self, width: usize) -> Vec<String> {
         let paint = self.paint;
         let mut lines = vec![paint.paint(Style::BOLD, clip(&self.title, width))];
+        // An info line ends with a path: its end is the part that names it.
         lines.extend(
             self.info
                 .iter()
-                .map(|line| paint.paint(Style::DIM, clip(line, width))),
+                .map(|line| paint.paint(Style::DIM, clip_middle(line, width))),
         );
         if !self.stage.is_empty() {
             lines.push(String::new());
@@ -407,8 +407,7 @@ impl Screen {
             LOGO.iter()
                 .enumerate()
                 .map(|(row, art)| {
-                    let shade = row as f32 / (LOGO.len() - 1) as f32;
-                    let art = paint.blue(shade, format!("{art:<LOGO_WIDTH$}"));
+                    let art = paint.paint(Style::CYAN, format!("{art:<LOGO_WIDTH$}"));
                     // The summary starts one row under the top of the logo.
                     let text = row.checked_sub(1).and_then(|row| summary.get(row));
                     format!(" {art}{:GAP$}{}", "", text.map_or("", String::as_str))
@@ -458,9 +457,7 @@ fn bar(done: u64, total: u64, width: usize, paint: Painter) -> String {
     // Six columns are for the percent.
     let cells = width.saturating_sub(6).min(BAR);
     let filled = (done as f64 / total.max(1) as f64 * cells as f64).round() as usize;
-    let mut text: String = (0..filled)
-        .map(|cell| paint.blue(cell as f32 / cells.max(2) as f32, "█"))
-        .collect();
+    let mut text = paint.paint(Style::CYAN, "█".repeat(filled));
     text.push_str(&paint.paint(Style::DIM, "░".repeat(cells - filled)));
     text.push_str(&format!("  {percent}%"));
     text

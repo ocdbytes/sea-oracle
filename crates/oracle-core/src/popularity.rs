@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::catalogue::Catalogue;
 use crate::csv;
-use crate::download;
+use crate::{curl, hub};
 
 /// How long saved numbers are used before they are fetched again.
 ///
@@ -35,8 +35,8 @@ const TIME_LIMIT: u32 = 10;
 /// together, the whole fetch ends within about [`TIME_LIMIT`] seconds.
 const PARALLEL: u32 = 100;
 
-/// The name of the saved numbers in an error of the CSV reader.
-const FILE: &str = "likes.csv";
+/// The name of the file in the sea-oracle home that holds the numbers.
+pub const FILE: &str = "likes.csv";
 const HEADER: &str = "model,likes,downloads_all_time";
 
 /// The likes and all-time downloads of repos, as Hugging Face reported them.
@@ -138,11 +138,11 @@ fn fetch(catalogue: &Catalogue) -> Option<Popularity> {
     for model in catalogue.models() {
         let url = format!(
             "{}?expand[]=likes&expand[]=downloadsAllTime",
-            download::api(model.id())
+            hub::api(model.id())
         );
-        config.push_str(&format!("url = {}\n", download::quoted(&url)));
+        config.push_str(&format!("url = {}\n", curl::quoted(&url)));
     }
-    let output = download::curl_output(&config).ok()?;
+    let output = curl::output(&config).ok()?;
     let mut numbers = parse(&String::from_utf8_lossy(&output.stdout));
     numbers.retain(|(id, ..)| catalogue.model(id).is_some());
     (!numbers.is_empty()).then(|| Popularity {

@@ -30,7 +30,8 @@ const ENGINES_FILE: &str = "data/engines.csv";
 const SUPPORT_FILE: &str = "data/support.csv";
 
 // ponytail: the files sit outside the crate directory, so the crate cannot be
-// published to a registry as it is. Copy them into the crate when that is needed.
+// published to a registry as it is. Copy them into the crate when that is
+// needed.
 const MODELS_CSV: &str = include_str!("../../../data/models.csv");
 const BUILDS_CSV: &str = include_str!("../../../data/builds.csv");
 const FILES_CSV: &str = include_str!("../../../data/files.csv");
@@ -39,7 +40,6 @@ const SUPPORT_CSV: &str = include_str!("../../../data/support.csv");
 
 /// The error returned when the catalogue files cannot be used.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum CatalogueError {
     /// A file is empty.
     MissingHeader {
@@ -124,6 +124,7 @@ pub struct UnknownValueError {
 }
 
 impl UnknownValueError {
+    /// Creates the error for the text `text`.
     pub(crate) fn new(text: &str) -> Self {
         Self {
             text: text.to_owned(),
@@ -173,7 +174,6 @@ fn flag(row: &csv::Record, column: &str) -> Result<bool, CatalogueError> {
 
 /// A way to run a build that does not fit in GPU memory as a whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum Method {
     /// The lookup table of the model stays on disk and rows are read on demand.
     TableOnDisk,
@@ -225,7 +225,6 @@ impl FromStr for Method {
 /// `models.md` section 11.6 gives the rule. The order is from most to least
 /// credible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
 pub enum Credibility {
     /// At least 1,000 likes and 100,000 downloads.
     High,
@@ -277,7 +276,6 @@ impl FromStr for Credibility {
 
 /// The kind of a model repo, from the `category` column of `data/models.csv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum Category {
     /// Edited or tuned for security work.
     SecurityTuned,
@@ -343,7 +341,6 @@ impl File {
 
 /// The file format of a build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum Format {
     /// GGUF files, as read by llama.cpp and engines derived from it.
     Gguf,
@@ -373,7 +370,8 @@ impl Format {
 impl FromStr for Format {
     type Err = UnknownValueError;
 
-    /// Parses a format name as written in `data/builds.csv` and `data/support.csv`.
+    /// Parses a format name as written in `data/builds.csv` and
+    /// `data/support.csv`.
     ///
     /// # Errors
     ///
@@ -592,6 +590,8 @@ struct Support {
 }
 
 impl Support {
+    /// Returns true when this entry covers `build` of `model` on a machine
+    /// like `hw`.
     fn covers(&self, model: &Model, build: &Build, hw: &Hardware) -> bool {
         (self.family == "*" || self.family == model.family())
             && self.formats.contains(&build.format())
@@ -879,7 +879,8 @@ mod tests {
             assert_eq!(model.revision().len(), 40, "revision of {}", model.id());
             for build in model.builds() {
                 assert!(!build.files().is_empty(), "files of {}", model.id());
-                // The sizes in the two files agree to the rounding of `build_gib`.
+                // The sizes in the two files agree to the rounding of
+                // `build_gib`.
                 let gib = Gib::from_bytes(build.bytes() as f64).get();
                 assert!(
                     (gib - build.size().get()).abs() < 0.06,
@@ -1138,7 +1139,8 @@ mod tests {
         // It runs neither on Apple Silicon nor without a GPU.
         assert!(!own.loads(a, a_gguf, &mac));
         assert!(!own.loads(a, a_gguf, &no_gpu));
-        // `any-gguf` loads every GGUF file on every machine and offers no method.
+        // `any-gguf` loads every GGUF file on every machine and offers no
+        // method.
         assert!(any.loads(a, a_gguf, &pc) && any.loads(b, b_gguf, &mac));
         assert!(any.loads(a, a_gguf, &no_gpu));
         assert!(!any.loads(a, a_exl3, &pc));

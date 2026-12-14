@@ -35,7 +35,6 @@ const COLUMNS: [&str; 6] = ["model", "build_file", "revision", "path", "bytes", 
 
 /// The error returned when the record cannot be written or read.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum RecordError {
     /// A file or folder operation failed.
     Io {
@@ -46,6 +45,8 @@ pub enum RecordError {
     },
     /// The file was written by another version.
     Outdated,
+    /// The file is empty, or is not a record of this program.
+    NotARecord,
     /// The file is not a record.
     Malformed(CatalogueError),
     /// Another command is writing to the location.
@@ -60,9 +61,15 @@ impl fmt::Display for RecordError {
                 f.write_str("the record of downloaded builds was written by another version")
             }
             Self::Malformed(_) => f.write_str("the record of downloaded builds is malformed"),
+            Self::NotARecord => write!(
+                f,
+                "the file {FILE} of the location is not a record of sea-oracle; move it out \
+                 of the location and run the same download command again: it records the \
+                 files that are there"
+            ),
             Self::Locked => f.write_str(
-                "another sea-oracle command is writing to this location; \
-                 wait until it ends, or use another location",
+                "another sea-oracle command is writing to this location; run the command \
+                 again when it ends",
             ),
         }
     }
@@ -73,7 +80,7 @@ impl Error for RecordError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Malformed(source) => Some(source),
-            Self::Outdated | Self::Locked => None,
+            Self::Outdated | Self::NotARecord | Self::Locked => None,
         }
     }
 }
@@ -158,11 +165,32 @@ pub fn lock(root: &Path) -> Result<Lock, RecordError> {
     std::fs::create_dir_all(root).map_err(io(root))?;
     let path = root.join(LOCK_FILE);
     let file = File::create(&path).map_err(io(&path))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Lock { _file: Some(file) }),
-        Err(TryLockError::WouldBlock) => Err(RecordError::Locked),
-        Err(TryLockError::Error(_)) => Ok(Lock { _file: None }),
+    // A command that only looks, through `is_locked`, holds the lock for an
+    // instant, so a held lock is asked for once more.
+    for attempt in 0..2 {
+        match file.try_lock() {
+            Ok(()) => return Ok(Lock { _file: Some(file) }),
+            Err(TryLockError::WouldBlock) if attempt == 0 => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(TryLockError::WouldBlock) => return Err(RecordError::Locked),
+            Err(TryLockError::Error(_)) => return Ok(Lock { _file: None }),
+        }
     }
+    Err(RecordError::Locked)
+}
+
+/// Returns true when another command holds the lock of the location `root`
+/// now, as `download` and `update` do while they write to it.
+///
+/// The lock is tried for reading and let go at once. A command that starts
+/// in that moment asks for the lock once more, so it does not stop for it.
+#[must_use]
+pub fn is_locked(root: &Path) -> bool {
+    // ponytail: a command that starts in that moment finds the lock held and
+    // stops; ask only after a problem was found, as `verify` does.
+    File::open(root.join(LOCK_FILE))
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
 /// The files of a location that can be seeded.
@@ -171,6 +199,8 @@ pub struct Seedable {
     repos: Vec<(String, Vec<Transfer>)>,
     refused: usize,
     unknown: usize,
+    absent: usize,
+    small: usize,
 }
 
 impl Seedable {
@@ -190,6 +220,20 @@ impl Seedable {
     /// the catalogue of this version does not hold their repo.
     pub fn unknown(&self) -> usize {
         self.unknown
+    }
+
+    /// Returns the number of recorded builds of repos that allow a torrent,
+    /// that are not seeded because none of their files that a torrent may
+    /// deliver is on disk.
+    pub fn absent(&self) -> usize {
+        self.absent
+    }
+
+    /// Returns the number of recorded builds of repos that allow a torrent,
+    /// that are not seeded because none of their files is one that a
+    /// torrent may deliver: of 32 MiB or more, with a SHA-256.
+    pub fn small(&self) -> usize {
+        self.small
     }
 }
 
@@ -229,29 +273,6 @@ impl Installed {
         builds
     }
 
-    /// Returns the recorded builds of the location `root` that lack a file
-    /// on disk, each as its repo id and its name. `download` records a
-    /// build before it fetches it, so these are the builds of a download
-    /// that was stopped.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DownloadError::UnsafePath`] when a path of the record
-    /// could leave `root`.
-    pub fn incomplete(&self, root: &Path) -> Result<Vec<(String, String)>, DownloadError> {
-        let mut found = Vec::new();
-        for files in self.builds() {
-            let mut missing = false;
-            for file in &files {
-                missing |= !file.transfer(root)?.is_present();
-            }
-            if let (true, Some(first)) = (missing, files.first()) {
-                found.push((first.model().to_owned(), first.build_file().to_owned()));
-            }
-        }
-        Ok(found)
-    }
-
     /// Returns the files of the location `root` that `seed` uploads: the
     /// recorded files that are on disk and that a torrent may deliver
     /// ([`Transfer::is_for_torrent`]), of the repos of `catalogue` that
@@ -280,8 +301,10 @@ impl Installed {
                 Some(_) => {}
             }
             let mut on_disk = Vec::new();
+            let mut eligible = false;
             for file in files {
                 let transfer = file.transfer(root)?;
+                eligible |= transfer.is_for_torrent();
                 if transfer.is_for_torrent() && transfer.is_present() {
                     on_disk.push(transfer);
                 }
@@ -290,12 +313,17 @@ impl Installed {
                 .repos
                 .iter_mut()
                 .find(|(repo, _)| repo == first.model());
+            if !eligible {
+                found.small += 1;
+                continue;
+            }
+            if on_disk.is_empty() {
+                found.absent += 1;
+                continue;
+            }
             match repo {
                 Some((_, files)) => files.extend(on_disk),
-                None if !on_disk.is_empty() => {
-                    found.repos.push((first.model().to_owned(), on_disk));
-                }
-                None => {}
+                None => found.repos.push((first.model().to_owned(), on_disk)),
             }
         }
         Ok(found)
@@ -307,7 +335,8 @@ impl Installed {
     /// A file that is recorded keeps the commit, the size and the SHA-256
     /// of the record. Every other file has those of the catalogue. A file
     /// that `update` moved to a newer commit is therefore not fetched again
-    /// at the commit of the catalogue.
+    /// at the commit of the catalogue. The files that the record holds for
+    /// the build and the catalogue does not, which `update` added, follow.
     ///
     /// # Errors
     ///
@@ -318,13 +347,24 @@ impl Installed {
         build: &Build,
         root: &Path,
     ) -> Result<Vec<Transfer>, DownloadError> {
-        download::transfers(model, build, root)?
+        let mut transfers = download::transfers(model, build, root)?
             .into_iter()
             .map(|transfer| match self.file(model.id(), transfer.path()) {
                 Some(file) => file.transfer(root),
                 None => Ok(transfer),
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        let added = self.files.iter().filter(|file| {
+            file.model == model.id()
+                && file.build_file == build.file()
+                && !transfers
+                    .iter()
+                    .any(|transfer| transfer.path() == file.path)
+        });
+        for file in added.collect::<Vec<_>>() {
+            transfers.push(file.transfer(root)?);
+        }
+        Ok(transfers)
     }
 
     /// Records the files of `transfers` as files of the build `build_file`
@@ -399,11 +439,17 @@ impl Installed {
     ///
     /// # Errors
     ///
-    /// Returns [`RecordError::Outdated`] when the text lacks the version
-    /// line, and [`RecordError::Malformed`] when the rows are not a record.
+    /// Returns [`RecordError::Outdated`] when the text is a record of
+    /// another version, [`RecordError::NotARecord`] when it is no record at
+    /// all, and [`RecordError::Malformed`] when the rows are not a record.
     pub fn parse(text: &str) -> Result<Self, RecordError> {
-        if text.lines().next() != Some(VERSION) {
-            return Err(RecordError::Outdated);
+        let first = text.lines().next().unwrap_or_default();
+        if first != VERSION {
+            return Err(if first.starts_with("# sea-oracle installed builds") {
+                RecordError::Outdated
+            } else {
+                RecordError::NotARecord
+            });
         }
         let rows: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
         let files = csv::read(FILE, &rows.join("\n"))
@@ -594,8 +640,10 @@ mod tests {
             Some("bb"),
             root,
         );
+        // It also added a file that the catalogue does not list.
+        let added = Transfer::new("pub/model", "rev2", "extra.json", 4, None, root);
         installed
-            .record("pub/model", "whole repo", &[newer.unwrap()])
+            .record("pub/model", "whole repo", &[newer.unwrap(), added.unwrap()])
             .unwrap();
         let transfers = installed
             .transfers(model, model.default_build(), root)
@@ -609,14 +657,21 @@ mod tests {
             [
                 ("weights.safetensors", "rev2", 31, Some("bb")),
                 ("config.json", "rev1", 3, None),
+                ("extra.json", "rev2", 4, None),
             ]
         );
     }
 
     #[test]
     fn a_file_of_another_version_or_with_a_bad_row_is_an_error() {
-        let outdated = Installed::parse("model,build_file,revision,path,bytes,sha256\n");
-        assert!(matches!(outdated, Err(RecordError::Outdated)));
+        let later = Installed::parse("# sea-oracle installed builds, version 9\n");
+        assert!(matches!(later, Err(RecordError::Outdated)));
+        for text in ["", "garbage\n"] {
+            assert!(matches!(
+                Installed::parse(text),
+                Err(RecordError::NotARecord)
+            ));
+        }
         let text =
             format!("{VERSION}\nmodel,build_file,revision,path,bytes,sha256\na/b,x,r,p,many,\n");
         let malformed = Installed::parse(&text).unwrap_err();
@@ -638,32 +693,13 @@ mod tests {
     }
 
     #[test]
-    fn a_recorded_build_that_lacks_a_file_is_incomplete() {
-        let root = fixtures::temp("incomplete");
-        let _ = std::fs::remove_dir_all(&root);
-        let mut installed = Installed::default();
-        let file = |repo: &str, path: &str| Transfer::new(repo, "r", path, 3, None, &root).unwrap();
-        let whole = [file("pub/done", "a.bin"), file("pub/done", "b.bin")];
-        let part = [file("pub/part", "a.bin"), file("pub/part", "b.bin")];
-        for transfer in whole.iter().chain(&part[..1]) {
-            std::fs::create_dir_all(transfer.target().parent().unwrap()).unwrap();
-            std::fs::write(transfer.target(), b"abc").unwrap();
-        }
-        installed.record("pub/done", "whole repo", &whole).unwrap();
-        installed.record("pub/part", "x.gguf", &part).unwrap();
-        let found = installed.incomplete(&root).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-
-        assert_eq!(found, [("pub/part".to_owned(), "x.gguf".to_owned())]);
-        assert!(Installed::default().incomplete(&root).unwrap().is_empty());
-    }
-
-    #[test]
     fn a_location_is_locked_by_one_command_at_a_time() {
         let root = fixtures::temp("lock");
         let _ = std::fs::remove_dir_all(&root);
+        let never = is_locked(&root);
         let first = lock(&root).unwrap();
         let second = lock(&root);
+        let held = is_locked(&root);
         drop(first);
         // A program that another test starts at this moment holds a copy of
         // the lock file until it runs, so the lock is asked for again.
@@ -674,10 +710,21 @@ mod tests {
             }
             free
         });
-        std::fs::remove_dir_all(&root).unwrap();
 
         assert!(matches!(second, Err(RecordError::Locked)));
         assert!(third);
+        // A lock that is let go within an instant, as `is_locked` lets it
+        // go, is taken on the second try.
+        let brief = lock(&root).unwrap();
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(brief);
+        });
+        let taken = lock(&root).is_ok();
+        let_go.join().unwrap();
+        assert!(taken);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!never && held);
     }
 
     #[test]
@@ -687,10 +734,12 @@ mod tests {
                       one_build_file\n\
                       open/one,apache-2.0,,f,moe,,high,1,stock,a.gguf\n\
                       shut/two,apache-2.0,gated,f,moe,,high,1,stock,a.gguf\n\
-                      free/three,other,,f,moe,,high,1,stock,a.gguf\n";
+                      free/three,other,,f,moe,,high,1,stock,a.gguf\n\
+                      open/five,mit,,f,moe,,high,1,stock,a.gguf\n";
         let builds = format!(
             "{}open/one,a.gguf,gguf,1,0,r\nopen/one,b.gguf,gguf,1,0,r\n\
-             shut/two,a.gguf,gguf,1,0,r\nfree/three,a.gguf,gguf,1,0,r\n",
+             shut/two,a.gguf,gguf,1,0,r\nfree/three,a.gguf,gguf,1,0,r\n\
+             open/five,a.gguf,gguf,1,0,r\nopen/five,b.gguf,gguf,1,0,r\n",
             fixtures::BUILDS
         );
         let catalogue =
@@ -714,6 +763,10 @@ mod tests {
         add("shut/two", "a.gguf", "a.gguf", LARGE, Some(ABC), true);
         add("free/three", "a.gguf", "a.gguf", LARGE, Some(ABC), true);
         add("left/four", "a.gguf", "a.gguf", LARGE, Some(ABC), true);
+        // A build whose large file is not on disk has nothing to seed, and
+        // neither has a build of small files.
+        add("open/five", "a.gguf", "a.gguf", LARGE, Some(ABC), false);
+        add("open/five", "b.gguf", "b.json", 3, Some(ABC), true);
         let found = installed.seedable(&catalogue, &root).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
 
@@ -726,5 +779,6 @@ mod tests {
         // A gated repo and a licence that is not Apache-2.0 or MIT, and a
         // repo that the catalogue does not hold.
         assert_eq!((found.refused(), found.unknown()), (2, 1));
+        assert_eq!((found.absent(), found.small()), (1, 1));
     }
 }

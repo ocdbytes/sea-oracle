@@ -20,13 +20,16 @@
 //!      105.9 GiB file   whole repo
 //! ```
 
+use std::path::{Path, PathBuf};
+
 use oracle_core::Gib;
 use oracle_core::catalogue::Catalogue;
 use oracle_core::fit::{self, Assessment, Fit};
 use oracle_core::hardware::{Hardware, HardwareError};
 use oracle_core::store::{Device, SavedList};
 
-use super::{Result, plural, with_causes};
+use super::Result;
+use crate::format::{fit_style, plural, with_causes};
 use crate::paths;
 use crate::style::{Painter, Style};
 
@@ -45,7 +48,10 @@ pub(crate) struct Args {
     free_disk: Option<Gib>,
 
     /// CPU and GPU share one memory pool [default on Apple Silicon]
-    #[arg(long)]
+    ///
+    /// Shared memory has no separate GPU memory, so it cannot be combined
+    /// with --vram.
+    #[arg(long, conflicts_with = "vram")]
     shared: bool,
 
     /// System memory left to the operating system, in GiB
@@ -69,21 +75,16 @@ pub(crate) struct Args {
 }
 
 impl Args {
-    /// Returns true when an option replaces a detected memory size, so that
-    /// the report may describe another machine than this one.
-    ///
-    /// The reserves are settings of this machine and do not count.
-    fn overrides_memory(&self) -> bool {
-        self.ram.is_some() || self.vram.is_some() || self.shared
-    }
-
     /// Detects the hardware and replaces detected values with given ones.
+    /// Returns it, and whether the options replaced the memory of this
+    /// machine with another, as [`replaced`] says.
     ///
     /// # Errors
     ///
     /// Returns an error when the system memory is neither detected nor given.
-    fn hardware(&self) -> Result<Hardware> {
-        let mut builder = Hardware::detect();
+    fn hardware(&self) -> Result<(Hardware, bool)> {
+        let detected = Hardware::detect();
+        let mut builder = detected.clone();
         if let Some(ram) = self.ram {
             builder = builder.ram(ram);
         }
@@ -102,13 +103,23 @@ impl Args {
         if self.shared {
             builder = builder.shared(true);
         }
-        builder.build().map_err(|error| match error {
-            HardwareError::UnknownMemory => {
-                "cannot detect the system memory; pass --ram GIB".into()
-            }
-            other => other.into(),
-        })
+        let hw = builder.build().map_err(
+            |HardwareError::UnknownMemory| "cannot detect the system memory; pass --ram GIB",
+        )?;
+        let other = replaced(detected.build().ok().as_ref(), &hw);
+        Ok((hw, other))
     }
+}
+
+/// Returns true when `hw` has other memory than `detected`, the machine
+/// without the options, so that the report may describe another machine
+/// than this one. The rule is that of the device check of `download`. A
+/// value that an option gives again does not count, and the reserves are
+/// settings of this machine and do not count either. Without a detected
+/// memory, the memory comes from the options.
+fn replaced(detected: Option<&Hardware>, hw: &Hardware) -> bool {
+    detected
+        .is_none_or(|detected| !Device::new(detected, fit::DEFAULT_CONTEXT, true).is_same_as(hw))
 }
 
 /// The heading, the colour and the explanation of one group of the report.
@@ -118,62 +129,65 @@ struct Group {
     note: &'static str,
 }
 
+/// Returns the group of the report that lists the builds with `fit`.
 fn group(fit: Fit) -> Group {
-    match fit {
-        Fit::Native => Group {
-            heading: "Runs natively",
-            style: Style::GREEN,
-            note: "The whole build fits in memory.",
-        },
-        Fit::TableOnDisk => Group {
-            heading: "Runs with the lookup table on disk",
-            style: Style::CYAN,
-            note: "The engine reads the model's lookup table from the SSD. The rest fits in memory.",
-        },
-        Fit::SplitWithRam => Group {
-            heading: "Runs with experts or layers in system RAM",
-            style: Style::YELLOW,
-            note: "The GPU holds part of the build and system RAM holds the rest. Slower.",
-        },
-        Fit::SsdStreaming => Group {
-            heading: "Runs with experts streamed from the SSD",
-            style: Style::MAGENTA,
-            note: "The engine reads expert weights from the SSD while it runs. Slow.",
-        },
-        _ => Group {
-            heading: "Does not run",
-            style: Style::RED,
-            note: "The smallest build is too large, or no engine loads it on this machine.",
-        },
+    let (heading, note) = match fit {
+        Fit::Native => ("Runs natively", "The whole build fits in memory."),
+        Fit::TableOnDisk => (
+            "Runs with the lookup table on disk",
+            "The engine reads the model's lookup table from the SSD. The rest fits in memory.",
+        ),
+        Fit::SplitWithRam => (
+            "Runs with experts or layers in system RAM",
+            "The GPU holds part of the build and system RAM holds the rest. Slower.",
+        ),
+        Fit::SsdStreaming => (
+            "Runs with experts streamed from the SSD",
+            "The engine reads expert weights from the SSD while it runs. Slow.",
+        ),
+        Fit::None => (
+            "Does not run",
+            "The smallest build is too large, or no engine loads it on this machine.",
+        ),
+    };
+    Group {
+        heading,
+        style: fit_style(fit),
+        note,
     }
 }
 
-/// Saves the builds that run and tells the user how to download them.
+/// Saves the builds that run into the sea-oracle home `home`, and returns
+/// the file and the number of builds, or why the list was not saved.
 ///
-/// `detected` is false when an option replaced a detected memory size. A
-/// failure to save is reported and does not fail the command, because the
-/// report itself was already printed.
+/// `detected` is false when an option replaced a detected memory size.
 fn save_list(
+    home: Option<&Path>,
     hw: &Hardware,
     context: Gib,
     assessments: &[Assessment<'_>],
     detected: bool,
-    paint: Painter,
-) {
-    let Some(home) = paths::oracle_home(paths::env) else {
-        let text = "The list was not saved: no home folder is known. Set SEA_ORACLE_HOME.";
-        outln!("{}", paint.paint(Style::YELLOW, text));
-        return;
-    };
-    let path = paths::saved_list(&home);
+) -> std::result::Result<(PathBuf, usize), String> {
+    let home = home.ok_or("no home folder is known. Set SEA_ORACLE_HOME")?;
+    let path = paths::saved_list(home);
     let list = SavedList::from_assessments(Device::new(hw, context, detected), assessments);
-    if let Err(error) = list.save(&path) {
-        let text = format!("The list was not saved: {}.", with_causes(&error));
-        outln!("{}", paint.paint(Style::YELLOW, text));
-        return;
-    }
+    list.save(&path).map_err(|error| with_causes(&error))?;
+    Ok((path, list.builds().len()))
+}
+
+/// Says where the list was saved and how to download its builds.
+///
+/// # Errors
+///
+/// Returns why the list was not saved. The report is printed before, so the
+/// command fails only after it: `download` would use an older list.
+fn print_saved(
+    saved: std::result::Result<(PathBuf, usize), String>,
+    detected: bool,
+    paint: Painter,
+) -> Result<()> {
+    let (path, count) = saved.map_err(|reason| format!("the list was not saved: {reason}"))?;
     let place = if detected { "here" } else { "with this memory" };
-    let count = list.builds().len();
     let saved = format!(
         "Saved the {} that {} {place} to {}.",
         plural(count, "build"),
@@ -186,8 +200,8 @@ fn save_list(
                     `sea-oracle download` needs --any-device.";
         outln!("{}", paint.paint(Style::DIM, text));
     }
-    if list.builds().is_empty() {
-        return;
+    if count == 0 {
+        return Ok(());
     }
     outln!();
     outln!(
@@ -209,6 +223,7 @@ fn save_list(
             paint.paint(Style::DIM, effect)
         );
     }
+    Ok(())
 }
 
 /// Formats the description of the machine as lines of label and value.
@@ -340,9 +355,10 @@ fn print_report(
     context: Gib,
     assessments: &[Assessment<'_>],
     options: &Args,
+    other: bool,
     paint: Painter,
 ) {
-    for line in hardware_lines(hw, context, options.overrides_memory(), paint) {
+    for line in hardware_lines(hw, context, other, paint) {
         outln!("{line}");
     }
     for fit in Fit::ALL {
@@ -390,14 +406,18 @@ fn print_report(
 ///
 /// Returns an error for undetectable memory or a malformed catalogue.
 pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
-    let hw = args.hardware()?;
+    let (hw, other) = args.hardware()?;
     let catalogue = Catalogue::load()?;
     let context = args.context.unwrap_or(fit::DEFAULT_CONTEXT);
     let assessments = fit::assess(&catalogue, &hw, context);
-    print_report(&hw, context, &assessments, args, paint);
+    let detected = !other;
+    // Saved before the report is printed: a reader of the output that stops
+    // early, as `head` does, ends the program at the next line.
+    let home = paths::oracle_home(paths::env);
+    let saved = save_list(home.as_deref(), &hw, context, &assessments, detected);
+    print_report(&hw, context, &assessments, args, other, paint);
     outln!();
-    save_list(&hw, context, &assessments, !args.overrides_memory(), paint);
-    Ok(())
+    print_saved(saved, detected, paint)
 }
 
 #[cfg(test)]
@@ -433,18 +453,40 @@ mod tests {
         assert!(parse::<Args>("--frobnicate").is_err());
         // `--disk` names an attached disk in the other commands.
         assert!(parse::<Args>("--disk 500").is_err());
+        // Shared memory has no GPU memory of its own.
+        assert!(parse::<Args>("--vram 8 --shared").is_err());
+        assert!(parse::<Args>("--shared --vram 8").is_err());
     }
 
     #[test]
     fn a_reserve_is_a_setting_and_a_memory_size_describes_another_machine() {
-        assert!(
-            !parse::<Args>("--reserve 4 --gpu-reserve 1 --context 3")
-                .unwrap()
-                .overrides_memory()
-        );
-        assert!(parse::<Args>("--vram 24").unwrap().overrides_memory());
-        assert!(parse::<Args>("--ram 64").unwrap().overrides_memory());
-        assert!(parse::<Args>("--shared").unwrap().overrides_memory());
+        let mac = || {
+            Hardware::builder()
+                .name("Mac")
+                .ram(Gib::new(24.0))
+                .apple_silicon(true)
+        };
+        let here = mac().build().unwrap();
+        // The same memory, given again, and another reserve: this machine.
+        assert!(!replaced(
+            Some(&here),
+            &mac().ram(Gib::new(24.0)).build().unwrap()
+        ));
+        assert!(!replaced(Some(&here), &mac().shared(true).build().unwrap()));
+        assert!(!replaced(
+            Some(&here),
+            &mac().reserve(Gib::new(4.0)).build().unwrap()
+        ));
+        // Other memory, a GPU of its own, or no detected memory: another one.
+        assert!(replaced(
+            Some(&here),
+            &mac().ram(Gib::new(64.0)).build().unwrap()
+        ));
+        assert!(replaced(
+            Some(&here),
+            &mac().vram(Gib::new(24.0)).build().unwrap()
+        ));
+        assert!(replaced(None, &here));
     }
 
     fn report(builds: &str, disk: f64) -> Vec<[String; 2]> {
@@ -466,6 +508,28 @@ mod tests {
             .iter()
             .map(|a| model_lines(a, fixtures::plain()))
             .collect()
+    }
+
+    #[test]
+    fn the_list_is_saved_into_the_home_or_says_why_not() {
+        let catalogue = fixtures::catalogue(
+            "pub/model,fam,moe,,high,1,stock,,\n",
+            "pub/model,a.gguf,gguf,4,0,rev\n",
+            "loader\n",
+            "loader,*,gguf,*,yes,yes,\n",
+        );
+        let hw = Hardware::builder().ram(Gib::new(32.0)).build().unwrap();
+        let assessments = fit::assess(&catalogue, &hw, fit::DEFAULT_CONTEXT);
+        let home = fixtures::temp("analyse-home");
+        let save = |home| save_list(home, &hw, fit::DEFAULT_CONTEXT, &assessments, true);
+
+        let saved = save(Some(home.as_path()));
+        let written = home.join("supported.csv").exists();
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(saved, Ok((home.join("supported.csv"), 1)));
+        assert!(written);
+        assert!(save(None).unwrap_err().contains("SEA_ORACLE_HOME"));
     }
 
     #[test]

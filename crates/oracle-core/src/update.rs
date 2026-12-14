@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::download::{self, DownloadError, Transfer};
 use crate::installed::InstalledFile;
+use crate::{curl, hub};
 
 /// The name of a build that holds every file of its repo.
 const WHOLE_REPO: &str = "whole repo";
@@ -84,7 +85,6 @@ impl Listing {
 
 /// Why the files of a repo could not be listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Unreachable {
     /// Hugging Face answered with this HTTP status. It answers 401 for a
     /// repo that was removed or made private.
@@ -126,10 +126,10 @@ pub fn listings(repos: &[&str]) -> Vec<Result<Listing, Unreachable>> {
          write-out = \"\\n%{{http_code}} {MARK}\\n\"\n"
     );
     for repo in repos {
-        let url = format!("{}?blobs=true", download::api(repo));
-        config.push_str(&format!("url = {}\n", download::quoted(&url)));
+        let url = format!("{}?blobs=true", hub::api(repo));
+        config.push_str(&format!("url = {}\n", curl::quoted(&url)));
     }
-    let answers = download::curl_output(&config)
+    let answers = curl::output(&config)
         .map(|output| answers(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or_default();
     (0..repos.len())
@@ -143,7 +143,6 @@ pub fn listings(repos: &[&str]) -> Vec<Result<Listing, Unreachable>> {
 
 /// What an update does with one file of a build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Kind {
     /// The file on Hugging Face is the downloaded one.
     Same,
@@ -155,8 +154,8 @@ pub enum Kind {
     /// The file is no longer in the repo. The local copy stays.
     Removed,
     /// The file is recorded and is not on disk: its download did not
-    /// finish, or it was deleted. Hugging Face still has the recorded file,
-    /// or publishes no SHA-256 to tell. `download` fetches it.
+    /// finish, or it was deleted. `download` fetches it at the commit of the
+    /// record, which still holds it when the repo no longer does.
     Missing,
 }
 
@@ -206,7 +205,6 @@ impl Change {
 
 /// The state of one downloaded build, compared with Hugging Face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Status {
     /// Every file is the one on Hugging Face.
     UpToDate,
@@ -277,10 +275,12 @@ fn without_shard(path: &str) -> String {
 /// location they are in. A file with a published SHA-256 is compared with
 /// the SHA-256 of the record. Any other file is compared by the Git blob id
 /// of the file on disk, so it counts as changed when it was edited. A
-/// recorded file that is not on disk is missing and not changed, unless its
-/// published SHA-256 differs from the record. A file of the listing that is
-/// not recorded is new when the build is the whole repo, or when it is
-/// another shard of the build.
+/// recorded file that is not on disk with its recorded size is missing and
+/// not changed, unless its published SHA-256 differs from the record. A
+/// file of the listing that is not recorded is new when it is another shard
+/// of a GGUF of the build, or, for a build of the whole repo, when it is no
+/// GGUF: a GGUF of another name is another quantisation, and so another
+/// build.
 ///
 /// # Errors
 ///
@@ -309,11 +309,19 @@ pub fn compare(
             None => transfer.with_git_blob(&remote.git_blob),
         })
     };
+    // A file is on disk as `download` and `verify` count it: with the
+    // recorded size.
+    let present = |file: &InstalledFile| {
+        Ok::<_, DownloadError>(
+            std::fs::metadata(file.transfer(root)?.target()).is_ok_and(|m| m.len() == file.bytes()),
+        )
+    };
     let mut changes = Vec::new();
     for file in build {
         let remote = listing.files.iter().find(|r| r.path == file.path());
         let (kind, transfer) = match remote {
-            None => (Kind::Removed, None),
+            None if present(file)? => (Kind::Removed, None),
+            None => (Kind::Missing, None),
             Some(remote) => {
                 let transfer = transfer(remote)?;
                 let target = transfer.target();
@@ -322,7 +330,7 @@ pub fn compare(
                         let recorded = file
                             .sha256()
                             .is_some_and(|old| old.eq_ignore_ascii_case(sha256));
-                        match (recorded, target.exists()) {
+                        match (recorded, present(file)?) {
                             (true, true) => Kind::Same,
                             (true, false) => Kind::Missing,
                             (false, _) => Kind::Changed,
@@ -352,9 +360,14 @@ pub fn compare(
             transfer,
         });
     }
-    let shards = without_shard(first.path());
+    let shards: Vec<String> = build
+        .iter()
+        .map(|file| without_shard(file.path()))
+        .collect();
     for remote in &listing.files {
-        let member = first.build_file() == WHOLE_REPO || without_shard(&remote.path) == shards;
+        let shard_of_build = shards.contains(&without_shard(&remote.path));
+        let member =
+            shard_of_build || (first.build_file() == WHOLE_REPO && !remote.path.ends_with(".gguf"));
         if member && !build.iter().any(|file| file.path() == remote.path) {
             changes.push(Change {
                 path: remote.path.clone(),
@@ -485,9 +498,12 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("same.json"), b"abc").unwrap();
         std::fs::write(folder.join("edited.json"), b"abd").unwrap();
+        std::fs::write(folder.join("gone.json"), b"abc").unwrap();
         // A file with a published SHA-256 is not read: it only has to be
-        // there.
-        std::fs::write(folder.join("weights.safetensors"), b"").unwrap();
+        // there with its recorded size.
+        std::fs::write(folder.join("weights.safetensors"), [0; 30]).unwrap();
+        // One that lost data counts as missing, as in `verify`.
+        std::fs::write(folder.join("absent.safetensors"), [0; 10]).unwrap();
         let installed = record(
             &root,
             "whole repo",
@@ -499,6 +515,7 @@ mod tests {
                 ("edited.json", 3, None),
                 ("missing.json", 3, None),
                 ("gone.json", 3, None),
+                ("vanished.json", 3, None),
             ],
         );
         let listing = Listing::parse(&answer(&[
@@ -509,6 +526,8 @@ mod tests {
             ("edited.json", 3, ABC_BLOB, None),
             ("missing.json", 3, ABC_BLOB, None),
             ("added.json", 4, "b3", None),
+            // Another quantisation is another build, and not a new file.
+            ("model-Q8_0.gguf", 50, "b9", Some("ee")),
         ]))
         .unwrap();
         let build = &installed.builds()[0];
@@ -526,6 +545,9 @@ mod tests {
                 ("edited.json", Kind::Changed),
                 ("missing.json", Kind::Missing),
                 ("gone.json", Kind::Removed),
+                // Left the repo and is not on disk: `download` fetches it at
+                // the commit of the record.
+                ("vanished.json", Kind::Missing),
                 ("added.json", Kind::New),
             ]
         );
@@ -553,12 +575,18 @@ mod tests {
         assert_eq!(fetched, ["old.safetensors", "edited.json", "added.json"]);
         // A removed file keeps its local copy, so it still counts.
         let after: u64 = changes.iter().map(Change::bytes_after).sum();
-        assert_eq!(after, 30 + 30 + 31 + 3 + 3 + 3 + 3 + 4);
+        assert_eq!(after, 30 + 30 + 31 + 3 + 3 + 3 + 3 + 3 + 4);
     }
 
     #[test]
     fn only_shards_of_the_same_build_are_new_files_of_a_gguf_build() {
-        let root = Path::new("/models");
+        let folder = crate::fixtures::temp("shards");
+        let root = folder.as_path();
+        // The old shards are on disk, so they stay as local copies.
+        std::fs::create_dir_all(root.join("pub/model")).unwrap();
+        for shard in ["a-00001-of-00002.gguf", "a-00002-of-00002.gguf"] {
+            std::fs::write(root.join("pub/model").join(shard), [0; 30]).unwrap();
+        }
         let installed = record(
             root,
             "a.gguf",
@@ -578,6 +606,7 @@ mod tests {
         ]))
         .unwrap();
         let changes = compare(&installed.builds()[0], &listing, root).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(
             kinds(&changes),
             [
@@ -589,7 +618,7 @@ mod tests {
             ]
         );
         // A path of the listing that leaves the location is refused.
-        let hostile = Listing::parse(&answer(&[("../../a.gguf", 1, "b1", Some("aa"))])).unwrap();
+        let hostile = Listing::parse(&answer(&[("../../a.json", 1, "b1", Some("aa"))])).unwrap();
         let whole = record(root, "whole repo", &[("config.json", 3, Some("aa"))]);
         let refused = compare(&whole.builds()[0], &hostile, root);
         assert!(matches!(refused, Err(DownloadError::UnsafePath { .. })));

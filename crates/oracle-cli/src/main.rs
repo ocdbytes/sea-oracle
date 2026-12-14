@@ -19,7 +19,7 @@ macro_rules! outln {
     ($($arg:tt)*) => {{
         let text = format!($($arg)*);
         // An open live screen shows the line, and prints it when it closes.
-        if !$crate::commands::live::log(&text) {
+        if !$crate::live::log(&text) {
             use std::io::Write as _;
             if let Err(error) = writeln!(std::io::stdout(), "{text}") {
                 $crate::stdout_failed(&error);
@@ -43,13 +43,17 @@ macro_rules! out {
 }
 
 mod commands;
+mod format;
+mod live;
 mod paths;
+mod progress;
 mod style;
+mod terminal;
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 /// Finds the open-weight models your machine can run, and downloads them.
 #[derive(Debug, Parser)]
@@ -57,8 +61,8 @@ use clap::Parser;
 struct Cli {
     /// Colour the output
     ///
-    /// `auto` colours the output on a terminal, unless NO_COLOR is set or
-    /// TERM is dumb.
+    /// `auto` colours the output on a terminal, unless `NO_COLOR` is set or
+    /// `TERM` is `dumb`.
     #[arg(long, global = true, value_name = "WHEN", default_value_t)]
     color: clap::ColorChoice,
 
@@ -68,11 +72,16 @@ struct Cli {
 
 /// Ends the program after a failed write to standard output.
 ///
-/// A closed pipe is the normal end of `sea-oracle ... | head`, so it is not an
-/// error. Any other failure is reported.
+/// A closed pipe, as after `sea-oracle ... | head`, ends the program as
+/// `SIGPIPE` ends other programs: quietly, and with the status that tells a
+/// shell with `pipefail` that the output was cut off. Its `curl` is stopped
+/// first, as for SIGTERM. Any other failure is reported.
 fn stdout_failed(error: &std::io::Error) -> ! {
     if error.kind() == std::io::ErrorKind::BrokenPipe {
-        std::process::exit(0);
+        oracle_core::curl::stop_all();
+        let _ = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGPIPE);
+        // 128 and the number of SIGPIPE: the status of a program that it ended.
+        std::process::exit(141);
     }
     // `eprintln!` would panic when standard error is closed as well.
     let _ = writeln!(
@@ -88,8 +97,8 @@ fn stdout_failed(error: &std::io::Error) -> ! {
 fn restore_terminal_at_the_end() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
-        commands::live::close();
-        commands::restore_terminal();
+        live::close();
+        terminal::restore_terminal();
         report(panic);
     }));
 
@@ -99,25 +108,50 @@ fn restore_terminal_at_the_end() {
     };
     std::thread::spawn(move || {
         if let Some(signal) = signals.forever().next() {
-            commands::live::close();
-            commands::restore_terminal();
+            live::close();
+            terminal::restore_terminal();
+            // The signal reached this program alone, and not its `curl`.
+            oracle_core::curl::stop_all();
             let _ = signal_hook::low_level::emulate_default_handler(signal);
         }
     });
 }
 
+/// Returns the value of `--color` in `args`, for the help and the errors of
+/// the command line, which `clap` prints before `--color` is parsed. A
+/// value that is not valid gives `auto`, and `clap` then reports it.
+fn color_of(args: impl IntoIterator<Item = std::ffi::OsString>) -> clap::ColorChoice {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.to_str() {
+            Some("--color") => args.next(),
+            Some(arg) => arg.strip_prefix("--color=").map(Into::into),
+            None => None,
+        };
+        if let Some(value) = value {
+            return value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_default();
+        }
+    }
+    clap::ColorChoice::Auto
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let color = color_of(std::env::args_os());
+    let matches = Cli::command().color(color).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     restore_terminal_at_the_end();
     match commands::run(&cli.command, style::Painter::stdout(cli.color)) {
         Ok(()) => ExitCode::SUCCESS,
+        // The screen or the prompt said what was left undone.
+        Err(error) if error.is::<terminal::Interrupted>() => ExitCode::from(130),
         Err(error) => {
             let paint = style::Painter::stderr(cli.color);
             let mut text = format!("{} {error}", paint.paint(style::Style::RED, "error:"));
-            let mut source = error.source();
-            while let Some(cause) = source {
+            for cause in format::causes(&*error) {
                 text.push_str(&format!("\n  caused by: {cause}"));
-                source = cause.source();
             }
             let _ = writeln!(std::io::stderr(), "{text}");
             ExitCode::FAILURE
@@ -128,7 +162,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
     fn the_command_line_definition_is_consistent() {
@@ -169,6 +202,25 @@ mod tests {
     }
 
     #[test]
+    fn the_colour_of_the_command_line_errors_follows_the_option() {
+        let color = |line: &str| color_of(line.split_whitespace().map(Into::into));
+        assert_eq!(
+            color("sea-oracle analyse --color never"),
+            clap::ColorChoice::Never
+        );
+        assert_eq!(
+            color("sea-oracle --color=always analyse"),
+            clap::ColorChoice::Always
+        );
+        assert_eq!(color("sea-oracle analyse"), clap::ColorChoice::Auto);
+        assert_eq!(color("sea-oracle analyse --color"), clap::ColorChoice::Auto);
+        assert_eq!(
+            color("sea-oracle analyse --color blue"),
+            clap::ColorChoice::Auto
+        );
+    }
+
+    #[test]
     fn the_colour_option_is_accepted_after_every_command() {
         let color = |line: &str| Cli::try_parse_from(line.split_whitespace()).map(|cli| cli.color);
         assert_eq!(
@@ -185,25 +237,9 @@ mod tests {
 
 #[cfg(test)]
 mod fixtures {
-    use oracle_core::catalogue::Catalogue;
+    pub(crate) use oracle_core::fixtures::{FILES, catalogue, temp};
 
     use crate::style::Painter;
-
-    pub(crate) const FILES: &str = "model,build_file,path,bytes,sha256\n";
-
-    pub(crate) fn catalogue(models: &str, builds: &str, engines: &str, support: &str) -> Catalogue {
-        let models = format!(
-            "model,family,arch,essential,credibility,likes,category,notes,one_build_file\n{models}"
-        );
-        let builds = format!("model,build_file,format,build_gib,table_gib,revision\n{builds}");
-        let engines = format!("engine\n{engines}");
-        let support = format!("engine,family,formats,publishers,apple,cpu_only,methods\n{support}");
-        Catalogue::from_csv(&models, &builds, &engines, &support).unwrap()
-    }
-
-    pub(crate) fn temp(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("oracle-{name}-{}", std::process::id()))
-    }
 
     pub(crate) fn env(
         vars: &'static [(&'static str, &'static str)],

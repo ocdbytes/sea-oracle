@@ -793,7 +793,7 @@ Memory a model can use:
 | Machine | GPU pool | RAM pool |
 |---|---|---|
 | CPU and GPU share one memory pool (Apple Silicon, or `--shared`) | RAM minus 8 GiB | none |
-| GPU with its own memory | GPU memory minus 1.5 GiB for a card of up to 16 GiB, minus 1 GiB for a larger card | RAM minus 6 GiB |
+| GPU with its own memory | GPU memory minus 1.5 GiB for each card of up to 16 GiB, and 1 GiB for each larger card | RAM minus 6 GiB |
 | No GPU, or a GPU whose memory is not above the GPU reserve | RAM minus 6 GiB, used in place of GPU memory | none |
 
 A GPU whose memory is not above the GPU reserve has no usable memory. The
@@ -951,7 +951,7 @@ asks for `sea-oracle analyse` otherwise.
 | `ram_gib`, `vram_gib` | System memory, and the memory of all GPUs together |
 | `shared_memory` | `yes` when CPU and GPU share one memory pool |
 | `reserve_gib`, `gpu_reserve_gib`, `context_gib` | The reserves of section 12.3 that were in use |
-| `memory_detected` | `no` when `--ram`, `--vram` or `--shared` replaced a detected value |
+| `memory_detected` | `no` when `--ram`, `--vram` or `--shared` replaced a detected value with another one, by the rule of the device check below; a value that an option gives again counts as detected |
 
 | Column | Meaning |
 |---|---|
@@ -1005,14 +1005,16 @@ The screen has four parts:
 | Part | Content |
 |---|---|
 | Header | The device of the saved list, the download location with its free space, the number and total size of the selected builds, and the use case |
-| List | Every build, in three groups: `Essential models that run`, `Other models that run` and `Models that do not run`. These are the sets that the keys `e`, `s` and `a` select. Each heading counts the selected builds of its group. |
+| List | Every build, in three groups: `Essential models that run`, `Other models that run` and `Models that do not run`. The keys `e`, `s` and `a` select in the first group, the first two, or all three: one build of each model, the first one, which fits best. Each heading counts the selected builds of its group. |
 | Details | The build under the cursor: the repo id, the file with its format, file count and size, how it runs with its memory and engines, the model's category and likes with their source (section 13.9), and its credibility and publisher status |
 | Keys | The keys of the table below |
 
 A row of the list shows the repo id, the size and how the build runs. A window
 of 100 columns or more also shows the file name of the build. The row under
 the cursor is highlighted. The screen needs a window of 72 columns and 17
-rows.
+rows. A smaller window shows only that, and takes only `q` and Esc, so no
+key acts on a list that is not shown. A window that grows shows the rows
+above the cursor, and no empty rows below the end of the list.
 
 | Key | Effect |
 |---|---|
@@ -1024,10 +1026,12 @@ rows.
 | `l` | Edit the download location. Enter accepts, Esc cancels. A leading `~` is the home folder. |
 | Enter | Download the selection |
 | `q` or Esc | Leave without a download |
+| Ctrl-C | Stop the command, also while the location is edited. It exits with code 130, as Ctrl-C does at a prompt and on the live screen. |
 
 Enter makes the check of section 13.4 for the selection and the location:
-the free space for the bytes still to write, and the largest file of a FAT
-file system. With a problem, the screen stays open and the `Selected` line
+the free space for the bytes still to write, the largest file of a FAT
+file system, a file in the place of the location, and a record that cannot
+be read. With a problem, the screen stays open and the `Selected` line
 shows it in red until the next key, so the selection is not lost. Before
 that, the line says `more than the free space` when the size of the
 selection is larger than the free space, without a look at the files that
@@ -1072,6 +1076,12 @@ are already there.
   Checked on 2026-12-11 with curl 8.7.1: a value with a raw line break made
   `curl` write a second file from a second address, and the same value with
   `\n` gave one file with the line break in its name.
+- **Space.** The bytes still to write are those of the files that are not
+  there, less their partial data, and less the data of a torrent only when a
+  torrent can deliver them: not with `--no-torrent`, because a file that
+  comes over HTTPS starts again.
+- **Space, in a dry run.** `--dry-run` prints the plan and then ends with
+  the same refusal and exit code 1, as the other refusals of a dry run do.
 - **Space.** The command stops before it starts when the bytes still to write
   are more than the free space of the location. For a file that is not
   there, these are its size less the data that an earlier run left: the
@@ -1087,24 +1097,42 @@ are already there.
   message. Two commands would each save their own copy of the record, and
   the rows of one would be lost. The system releases the lock when the
   command ends in any way. On a file system without locks, the location is
-  used without one. `verify` and `seed` only read and take no lock.
+  used without one. `verify` only reads and takes no lock. When it finds a
+  problem while another command holds the lock, it says so, because
+  `download` would then refuse the location. `seed` reads its files without
+  the lock, and takes it only to write the torrent file of a repo.
+  `download` takes the files of each build from the record that it reads
+  under the lock, so a file that `update` moved to a newer commit while
+  `download` waited for its question or its token is not fetched at the
+  old commit. `update` stops when the record changed while it waited, and
+  asks to be run again. A command that only looks at the lock, as `verify`
+  and the offer of a stopped download do, holds it for an instant; a
+  command that starts in that instant asks for it once more after 100
+  milliseconds. A location whose lock is held has a download that runs, and
+  is not offered as stopped. Writing the empty file after a no takes the
+  lock as well.
 - **A download that was stopped.** Before it fetches, `download` writes the
   repo id and the name of each selected build to `download.pending` in the
-  location, and the location to `last-location` in `SEA_ORACLE_HOME`. It
-  removes `download.pending` when no file failed. A run without a preset
+  location, and the location to `last-location` in `SEA_ORACLE_HOME`, as an
+  absolute path, so that a run from another folder finds it. A relative
+  `--dir` is taken from the current folder. It removes `download.pending`
+  when no file failed. A run without a preset
   looks for that file first, in the location of the options and, without
   `--dir` and `--disk`, in the location of the last download. When it is
-  there, the command names the builds and asks whether to continue. With
-  yes or `--yes`, these builds are the selection and the selection screen
-  does not open. With no, the file is written without a build, so that the
-  download is not offered again. A run with a preset does not look for it:
-  the same preset selects the same builds again. Builds that the catalogue
-  no longer has are left out. A location without the file, as a version
-  before 0.0.4 left it, gives the builds of the record that lack a file on
-  disk. The record is written before a build is fetched, so these are the
-  builds that had started, and not the ones that were selected and had not
-  started. Checked on 2026-12-12 with a download that the released 0.0.3
-  stopped on an exFAT disk image: 0.0.4 offered the build that had started.
+  there, the command names the builds and asks whether to continue. The
+  answer is `y`, `yes`, `n` or `no` in any case, or an empty line for yes;
+  another answer is asked again, and the end of the input ends the command
+  without an answer. With yes or `--yes`, these builds are the selection and
+  the selection screen does not open. They are continued also when the
+  saved list no longer holds them, as after `analyse` with other options.
+  With no, the file is written without a build, so that the download is not
+  offered again. A run with a preset does not look for it: the same preset
+  selects the same builds again. It keeps the builds of another stopped
+  download of the location in the file, and leaves them there when it ends.
+  Builds that the catalogue no longer has are left out, and the command says
+  how many. When none is left, the file is written without a build as after
+  a no. `--dry-run` writes neither. A location without the file has no
+  stopped download.
 - **Resume.** The data is written to a file ending in `.part`. A file that is
   already complete is skipped, and a partial file is continued. An
   interrupted download can be run again. A partial file that is larger than
@@ -1196,8 +1224,8 @@ publisher/model,whole repo,292bf1efc06ba39567da7351f2ad7a522afa3959,config.json,
   which then takes the name `installed.csv`. A command that is stopped while
   it writes, and a disk that is full, leave the record as it was. The saved
   list, the saved likes and the torrent file of a repo are written in the
-  same way. The data is not synced to the disk before the rename, so a power
-  cut at that moment is not covered.
+  same way. The data is synced to the disk before the rename, so that after
+  a power cut the name does not stand for an empty file.
 - **The SHA-256 of a file in Git LFS** is the value that Hugging Face
   publishes. `download` compares it before the file gets its name.
 - **The SHA-256 of any other file** is computed from the downloaded file on
@@ -1212,7 +1240,12 @@ publisher/model,whole repo,292bf1efc06ba39567da7351f2ad7a522afa3959,config.json,
   Run the same `download` command again: it skips the files that are there
   and records them. A file in Git LFS gets the SHA-256 of the catalogue
   without being hashed, and `verify` then checks it.
-- **Another version.** A file without the version line is refused.
+- **Another version.** A file without the version line is refused. One that
+  starts with the version line of another version is a record of another
+  version. Any other file, also an empty
+  one, is no record: the command says so, and that moving the file out of
+  the location and running the same `download` command again records the
+  files that are there.
 - **Written as a whole.** The record is written to `installed.csv.part`,
   synced to the disk, and then renamed, so a command that is stopped or a
   full disk leaves the record as it was. The saved list and the saved likes
@@ -1244,7 +1277,8 @@ readable. `verify`, `update` and `seed` also end with exit code 1 when the
 location is not a folder, so that a path with a typing error or a disk that
 is not attached does not pass as "nothing to check". It only
 reads. To repair, delete a file with a wrong size or SHA-256 and run
-`sea-oracle download` again. `download` skips a file that is there with the
+the `download` command that the message names, with the `--dir` of the
+location. `download` skips a file that is there with the
 right size, so it does not replace a file with a wrong SHA-256 by itself.
 
 The SHA-256 that Hugging Face publishes is the value `lfs.sha256` of its API,
@@ -1289,14 +1323,20 @@ The command works in these steps:
      The command computes this id for the file on disk and compares it with
      `blobId`. A file that was edited on this machine therefore counts as
      changed.
-   - A recorded file that is not on disk is `missing`, and not changed. It is
+   - A recorded file that is not on disk with its recorded size is
+     `missing`, and not changed, as `download` and `verify` count it. It is
      left to `download`, which fetches it at the commit of the record. The
      exception is a file whose published SHA-256 differs from the record:
-     it is changed, and `update` fetches it.
+     it is changed, and `update` fetches it. A recorded file that is no
+     longer in the repo is `removed` when it is on disk, and `missing` when
+     it is not: the commit of the record still holds it. `download` fetches
+     every file that the record holds for a build, also one that `update`
+     added and the catalogue does not list.
 4. **Find new files.** A listed file that is not in the record belongs to the
-   build when the build is `whole repo`. For any other build it belongs when
-   its path without the shard suffix of section 11.9 equals that of the
-   recorded files.
+   build when its path without the shard suffix of section 11.9 equals that
+   of a recorded file. For a build that is `whole repo`, every listed file
+   that is no GGUF belongs to it too. A GGUF of another name is another
+   quantisation, so another build, and is not added.
 5. **Report each build** with one of the states below.
 6. **Apply the memory rules again** to a changed build. The rules of section
    12.3 are applied to the size that the build has before and after the
@@ -1328,7 +1368,7 @@ The command works in these steps:
 | `up to date` | Every file is the one on Hugging Face. |
 | `changed` | At least one file has another content or is new. The line gives the number and size of the files to fetch, how the size of the build changes, and the day of the last change of the repo. |
 | `incomplete` | No file is to fetch, and at least one recorded file is not on disk. This is the state after a download that did not finish. Run `sea-oracle download` for the build again. |
-| `removed upstream` | No file is to fetch, no file is missing, and at least one file is no longer in the repo. |
+| `removed upstream` | No file is to fetch, no file is missing, and at least one file is no longer in the repo. Its local copy stays. |
 | `not reachable` | The files of the repo could not be listed. |
 
 Under a build, each file that is not the same has a line: `changed`, `new`,
@@ -1337,8 +1377,9 @@ The missing files are counted and not listed, because an interrupted download
 can leave many. `verify` lists them.
 
 The command ends with exit code 1 when a file failed, a build was not
-reachable, or a recorded file is not on disk. It first handles the builds
-that it can update. Without a terminal, it needs `--yes`.
+reachable, or a recorded file is not on disk with its recorded size. The
+message names the `download` command, with `--dir`, that fetches it. It
+first handles the builds that it can update. Without a terminal, it needs `--yes`.
 
 An interrupted update leaves every file either old or new, and the record
 names the one that is there. Run the command again to continue. A partial
@@ -1369,8 +1410,9 @@ command looks for the token in the order of the Hugging Face tools:
 2. The file named by `HF_TOKEN_PATH`.
 3. The file `token` in `HF_HOME`, which defaults to `~/.cache/huggingface`.
 
-When it finds none, it asks for the token and does not show what is typed. It
-then asks Hugging Face whether the token is accepted, and stops if it is not.
+When it finds none, it asks for the token and does not show what is typed.
+Esc cancels, and Ctrl-C stops the command with exit code 130. It then asks
+Hugging Face whether the token is accepted, and stops if it is not.
 `curl` receives the token on its standard input and not on its command line,
 so other users of the machine cannot read it from the process list. `curl`
 sends it to `huggingface.co` only, and not to the host that a large file is
@@ -1581,9 +1623,7 @@ arrived. The commit of the torrent is not compared: the SHA-256 decides.
 the repo and not after the torrent. When the index lists another torrent of
 the repo later, that torrent checks the data that is there against its own
 piece hashes and continues it, and no folder of an old torrent is left
-behind. A version before 0.0.4 named the folder by the info-hash of the
-torrent. Such a folder is moved to the folder of the repo when it holds a
-file of the build, before the torrent starts. A complete file is then
+behind. A complete file is then
 treated as a file that `curl` completed: it gets its name only when it has
 the size and the SHA-256 of its transfer (section 13.4). The piece hashes of
 the torrent are not what a file is accepted by, so an index, a peer or a
@@ -1593,6 +1633,9 @@ torrent with other data costs time and cannot change what is accepted.
 cases:
 
 - The index does not answer, or lists no torrent of the repo with a seeder.
+  The two are said apart: "could not be asked" is not "lists no torrent".
+  After the index answered, the space check of the plan is made again, with
+  the data of a torrent counted only for a build that a torrent delivers.
 - No peer gives the file list in 30 seconds.
 - The torrent does not hold a file with that path and size.
 - The torrent delivers no byte for 30 seconds. A torrent that delivers
@@ -1617,9 +1660,14 @@ other peers. `--no-seed` turns that off. It opens no port for this.
 `sea-oracle seed` uploads the builds that are on disk. It reads the record
 of the location. It takes the torrent of a repo from the torrent file of
 the location (see below). Only for a repo without that file, it asks the
-index for the magnet link and peers for the file list. It seeds a file when
-the torrent holds it with the path and the size of the record, and the file
-passes the piece check of the torrent. It opens a port for peers and runs
+index for the magnet link and peers for the file list, after it said that
+the index sees the address. It seeds the files of a torrent when the torrent
+holds them with the path and the size of the record, and all of them pass
+the piece check of the torrent: one file that fails keeps the whole torrent
+from being seeded, and the command says so. A build of a repo that allows a
+torrent is named with its reason when none of its files of 32 MiB or more
+with a SHA-256 is on disk, or when it has no such file. It opens a port for
+peers and runs
 until Ctrl-C or `--minutes`. It reads the files where they are, through a
 storage that refuses every write, so it needs no hard links and no copy.
 
@@ -1630,7 +1678,9 @@ of a `.torrent` file.
 - `download` writes it when at least one file from the torrent was accepted
   by its SHA-256.
 - `seed` writes it when peers gave the file list and the files on disk pass
-  the check.
+  the check, under the lock of the location, and only when the record still
+  holds these files as they were checked: `update` may have replaced one
+  and removed the torrent file meanwhile.
 - `update` removes it when it replaces a file of the repo that has 32 MiB
   or more and a SHA-256, because the torrent describes the old file.
 - The data is written under the name `name.torrent.part` and then renamed.
@@ -1733,7 +1783,7 @@ Limits:
 ### 13.12 The live screen of `download` and `seed`
 
 On a terminal, `download` shows a screen while it fetches files, and `seed`
-while it seeds. The code is in `crates/oracle-cli/src/commands/live.rs`.
+while it seeds. The code is in `crates/oracle-cli/src/live.rs`.
 
 **It is only a view.** The commands print the same lines as without it. A
 line goes to the lower part of the screen in place of the terminal, and the
@@ -1742,7 +1792,7 @@ closes, the lines are printed to the terminal in their order.
 
 | Part | Content |
 |---|---|
-| Upper left | The logo, with a blue gradient from its top to its bottom |
+| Upper left | The logo, in cyan |
 | Upper right | The command, the device and the location, what is being done, and for `download` a bar with the bytes done, the speed, the time left and the peers of a torrent |
 | Lower part | The last lines that the command printed |
 | Last row | The keys |
@@ -1766,7 +1816,10 @@ every process of the process group, which is what the terminal does for
 Ctrl-C without a screen ([POSIX, `kill`](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/kill.html):
 a process id of 0 means the process group of the caller). `download` and its
 `curl` end as they do without a screen: a partial file stays and the next
-run continues it. `seed` ends its session and exits with code 0. The signal
+run continues it. `seed` ends its session and exits with code 0 once it
+seeds, because that is how it ends. While it still checks the files and
+waits for file lists, it has done nothing yet, and exits with code 130 as
+`download` does. The signal
 is sent with `sh -c 'kill -INT 0'`, because `kill` is built into the shell
 and the program of that name is not on every system. When no shell can be
 run, or the command still runs 10 seconds later, the program exits with code
@@ -1774,21 +1827,24 @@ run, or the command still runs 10 seconds later, the program exits with code
 
 **A signal or a panic.** For SIGTERM and SIGHUP, as from `kill PID`, from
 `timeout` or from a closed SSH session, the program first closes the screen,
-puts the terminal back and prints the lines of the screen, and then ends as
-the signal asks. A panic does the same before its message is printed, so
+puts the terminal back and prints the lines of the screen, stops the `curl`
+processes that it started, and then ends as the signal asks. The signal
+reached the program alone, and its `curl` would otherwise go on writing into
+the location after the lock is released. A panic does the same before its message is printed, so
 that the message is not lost with the alternate screen. The selection screen
 and the token prompt put the terminal back in the same way. SIGINT is not
 handled: on a screen, Ctrl-C is a key.
+
+**Long lines.** A line of the summary that is wider than the window loses
+its middle, so that its label and the end of its path stay. Other lines are
+cut at the end.
 
 **Detach.** The screen closes and the terminal is as before. The command
 runs on in the same terminal, with the output of `--plain`. It is not moved
 to the background.
 
-**Colours.** The gradient runs from the colour 130, 200, 255 to the colour
-40, 100, 235 (red, green, blue). A terminal that sets `COLORTERM` to
-`truecolor` or `24bit` gets these colours. Every other one gets six blues of
-the 256-colour palette: 117, 111, 75, 69, 33 and 27. `--color never` and
-`NO_COLOR` give a screen without colours.
+**Colours.** The logo and the done part of the bar are cyan.
+`--color never` and `NO_COLOR` give a screen without colours.
 
 Checked on 2026-12-11 in a pseudo-terminal on macOS: the screen of
 `download` with files from Hugging Face and from a torrent, a download to its
@@ -1799,8 +1855,8 @@ by 30 and 45 by 12, and the screen of `seed` with `q`. After each stop no
 Limits:
 
 - **A stop needs a shell.** Without `sh` the program exits, and a `curl`
-  process that runs then goes on until its file is complete. The same holds
-  for SIGTERM that is sent to the program alone: its `curl` is not stopped.
+  process that runs then goes on until its file is complete. This holds for
+  `q`, Ctrl-C, SIGTERM and SIGHUP.
 - **Checked on 2026-12-11 in a pseudo-terminal on macOS:** SIGTERM and SIGHUP
   with the screen of `download` and with the selection screen open. Each
   time the alternate screen was left, the cursor was shown, echo and line
