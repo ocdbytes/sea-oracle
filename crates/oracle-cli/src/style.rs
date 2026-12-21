@@ -20,6 +20,8 @@ use clap::ColorChoice;
 pub(crate) struct Style(&'static str);
 
 impl Style {
+    /// Machine-readable output, independent of the color setting.
+    pub(crate) const PLAIN: Self = Self("");
     /// Bold text, for names and headings.
     pub(crate) const BOLD: Self = Self("1");
     /// Dim text, for labels and secondary information.
@@ -84,7 +86,7 @@ fn resolve(choice: ColorChoice, terminal: bool, env: impl Fn(&str) -> Option<Str
 
 /// Returns `text` in `style` when `styled`, and as it is otherwise.
 fn wrap(styled: bool, style: Style, text: impl Display) -> String {
-    if styled {
+    if styled && style != Style::PLAIN {
         format!("\x1b[{}m{text}\x1b[0m", style.0)
     } else {
         text.to_string()

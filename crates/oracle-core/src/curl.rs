@@ -117,12 +117,20 @@ pub(crate) fn request(url: &str, output: &Path) -> String {
 /// Starts `curl` with `config` on its standard input and its standard
 /// output in a pipe.
 fn spawn(config: &str) -> Result<Child, DownloadError> {
+    spawn_config(&mut Command::new("curl"), config, Stdio::piped())
+}
+
+fn spawn_config(
+    command: &mut Command,
+    config: &str,
+    stdout: Stdio,
+) -> Result<Child, DownloadError> {
     // `-q` first: `curl` then does not read `~/.curlrc`, whose options could
     // change the output parsed here.
-    let mut child = Command::new("curl")
+    let mut child = command
         .args(["-q", "--config", "-"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .spawn()
         .map_err(DownloadError::CurlMissing)?;
     running().push(child.id());
@@ -131,6 +139,82 @@ fn spawn(config: &str) -> Result<Child, DownloadError> {
         let _ = stdin.write_all(config.as_bytes());
     }
     Ok(child)
+}
+
+/// Fetches engine release data into a staging file. Callers must verify
+/// artifacts before use and bound metadata sizes before parsing.
+pub(crate) fn artifact<E>(
+    command: &mut Command,
+    url: &str,
+    filename: &Path,
+    max_bytes: Option<u64>,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<Result<(), String>, E> {
+    check()?;
+    let mut config = format!(
+        "silent\nshow-error\nfail\nlocation\nproto = \"=https\"\n\
+         proto-redir = \"=https\"\nconnect-timeout = 10\nspeed-limit = 1\n\
+         speed-time = 30\nmax-time = 300\n{}",
+        request(url, filename)
+    );
+    if let Some(max_bytes) = max_bytes {
+        use std::fmt::Write as _;
+        writeln!(config, "max-filesize = {max_bytes}").expect("write to String");
+    }
+    let mut child = match spawn_config(command, &config, Stdio::null()) {
+        Ok(child) => child,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    let result = loop {
+        if let Err(error) = check() {
+            break Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                forget(child.id());
+                return Ok(if status.success() {
+                    Ok(())
+                } else {
+                    Err(status
+                        .code()
+                        .and_then(reason)
+                        .map_or_else(|| status.to_string(), str::to_owned))
+                });
+            }
+            Err(error) => break Ok(Err(error.to_string())),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    // Do not leave a writer in the staging directory on cancellation or a failed wait.
+    let _ = child.kill();
+    let _ = child.wait();
+    forget(child.id());
+    result
+}
+
+/// Fetches only the status of a job's checked local health URL. Do not follow
+/// redirects, use proxies or inherit credential/CA overrides in `command`.
+pub(crate) fn health_status(
+    command: &mut Command,
+    url: &str,
+    ca_cert: Option<&Path>,
+) -> Option<u16> {
+    let mut config = format!(
+        "silent\nproto = \"=http,https\"\nnoproxy = \"*\"\nconnect-timeout = 1\nmax-time = 3\nwrite-out = \"%{{http_code}}\"\n{}",
+        request(url, Path::new("/dev/null"))
+    );
+    if let Some(ca) = ca_cert {
+        use std::fmt::Write as _;
+        writeln!(config, "cacert = {}", quoted(ca.to_str()?)).expect("write to String");
+    }
+    command.stderr(Stdio::null());
+    let child = spawn_config(command, &config, Stdio::piped()).ok()?;
+    let id = child.id();
+    let output = child.wait_with_output();
+    forget(id);
+    let output = output.ok()?;
+    let code: u16 = std::str::from_utf8(&output.stdout).ok()?.parse().ok()?;
+    (output.status.success() && (100..=599).contains(&code)).then_some(code)
 }
 
 /// Runs `curl` with `config` on standard input and returns what it wrote to

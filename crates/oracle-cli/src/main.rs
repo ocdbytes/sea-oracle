@@ -50,6 +50,7 @@ mod progress;
 mod style;
 mod terminal;
 
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -120,42 +121,137 @@ fn restore_terminal_at_the_end() {
 /// Returns the value of `--color` in `args`, for the help and the errors of
 /// the command line, which `clap` prints before `--color` is parsed. A
 /// value that is not valid gives `auto`, and `clap` then reports it.
-fn color_of(args: impl IntoIterator<Item = std::ffi::OsString>) -> clap::ColorChoice {
+fn color_of(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> clap::ColorChoice {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let value = match arg.to_str() {
-            Some("--color") => args.next(),
-            Some(arg) => arg.strip_prefix("--color=").map(Into::into),
-            None => None,
+        let Some(arg) = arg.as_ref().to_str() else {
+            continue;
         };
-        if let Some(value) = value {
-            return value
-                .to_str()
-                .and_then(|value| value.parse().ok())
+        if arg == "--color" {
+            return args
+                .next()
+                .and_then(|value| value.as_ref().to_str()?.parse().ok())
                 .unwrap_or_default();
+        }
+        if let Some(value) = arg.strip_prefix("--color=") {
+            return value.parse().unwrap_or_default();
         }
     }
     clap::ColorChoice::Auto
 }
 
+/// An optional flag value normally consumes the next positional token. Only
+/// join the two named install channels so a bare flag never takes MODEL.
+fn join_install_channel(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter().peekable();
+    let mut joined = Vec::new();
+    joined.extend(args.next());
+    loop {
+        let Some(arg) = args.next() else {
+            return joined;
+        };
+        let is_serve = arg == "serve";
+        let separate_color = arg == "--color";
+        let inline_color = arg.as_encoded_bytes().starts_with(b"--color=");
+        joined.push(arg);
+        if is_serve {
+            break;
+        }
+        if separate_color {
+            joined.extend(args.next());
+        } else if !inline_color {
+            joined.extend(args);
+            return joined;
+        }
+    }
+
+    while let Some(mut arg) = args.next() {
+        if arg == "--" {
+            joined.push(arg);
+            joined.extend(args);
+            break;
+        }
+        if arg == "--install"
+            && let Some(channel @ ("pinned" | "latest")) = args.peek().and_then(|arg| arg.to_str())
+        {
+            arg.push("=");
+            arg.push(channel);
+            args.next();
+        }
+        joined.push(arg);
+    }
+    joined
+}
+
+fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
+    use clap::parser::ValueSource;
+
+    let args = join_install_channel(args);
+    let mut command = Cli::command().color(color_of(&args));
+    let matches = command.try_get_matches_from_mut(args)?;
+    let conflict = matches.subcommand_matches("serve").and_then(|serve| {
+        let action = serve.subcommand_name()?;
+        command
+            .find_subcommand("serve")
+            .expect("serve subcommand")
+            .get_arguments()
+            .find(|arg| {
+                !arg.is_global_set()
+                    && serve.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine)
+            })
+            .map(|arg| format!("{arg} cannot be used with 'serve {action}'"))
+    });
+    if let Some(message) = conflict {
+        return Err(command.error(clap::error::ErrorKind::ArgumentConflict, message));
+    }
+    Cli::from_arg_matches(&matches)
+}
+
+fn serve_cancellation() -> std::io::Result<oracle_core::serve::Cancellation> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+    let cancellation = oracle_core::serve::Cancellation::default();
+    for signal in [SIGINT, SIGHUP, SIGTERM] {
+        signal_hook::flag::register_usize(signal, cancellation.flag().clone(), signal as usize)?;
+    }
+    Ok(cancellation)
+}
+
+fn run(command: &commands::Command) -> commands::Result<()> {
+    if let commands::Command::Serve(args) = command {
+        if args.is_model() {
+            let cancellation = serve_cancellation()?;
+            let result = commands::run(command, Some(&cancellation));
+            cancellation.check()?;
+            return result;
+        }
+        // Setup installs its cooperative handler only after approval. Until
+        // then the line prompt must remain interruptible with default signals.
+    } else {
+        restore_terminal_at_the_end();
+    }
+    commands::run(command, None)
+}
+
 fn main() -> ExitCode {
-    let color = color_of(std::env::args_os());
-    let matches = Cli::command().color(color).get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-    restore_terminal_at_the_end();
+    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|error| error.exit());
     style::init(cli.color);
-    match commands::run(&cli.command) {
+    match run(&cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         // The screen or the prompt said what was left undone.
         Err(error) if error.is::<terminal::Interrupted>() => ExitCode::from(130),
         Err(error) => {
+            let code = error
+                .downcast_ref::<oracle_core::serve::Error>()
+                .and_then(oracle_core::serve::Error::signal)
+                .map_or(1, |signal| 128 + signal);
             let label = style::paint_stderr(cli.color, style::Style::RED, "error:");
             let mut text = format!("{label} {error}");
             for cause in format::causes(&*error) {
                 text.push_str(&format!("\n  caused by: {cause}"));
             }
             let _ = writeln!(std::io::stderr(), "{text}");
-            ExitCode::FAILURE
+            ExitCode::from(code)
         }
     }
 }
@@ -203,8 +299,88 @@ mod tests {
     }
 
     #[test]
+    fn serving_distinguishes_a_model_path_from_local_setup() {
+        let parse = |line: &str| parse_cli(line.split_whitespace().map(Into::into));
+        let commands::Command::Serve(args) = parse("sea-oracle serve ./local").unwrap().command
+        else {
+            panic!("expected serve");
+        };
+        assert!(args.is_model());
+
+        let setup = "local setup --transport loopback --url http://127.0.0.1:8080 --client pi --alias fixture --context-window 2048";
+        let commands::Command::Serve(args) =
+            parse(&format!("sea-oracle serve {setup}")).unwrap().command
+        else {
+            panic!("expected serve");
+        };
+        assert!(!args.is_model());
+        assert_eq!(
+            parse(&format!("sea-oracle serve --color never {setup}"))
+                .unwrap()
+                .color,
+            clap::ColorChoice::Never
+        );
+        for arg in ["--install", "--dry-run", "--host 127.0.0.1", "model.gguf"] {
+            let error = parse(&format!("sea-oracle serve {arg} {setup}")).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{error}"
+            );
+        }
+        assert!(parse("sea-oracle serve --dry-run").is_err());
+    }
+
+    #[test]
+    fn latest_install_is_opt_in_and_cannot_use_an_external_binary() {
+        let parse = |line: &str| parse_cli(line.split_whitespace().map(Into::into));
+        for line in [
+            "serve model.gguf --install",
+            "serve --install model.gguf",
+            "serve --install latest model.gguf",
+            "serve model.gguf --install latest",
+            "serve model.gguf --install=latest",
+            "serve model-directory --engine mlx-lm --install latest --dry-run",
+            "serve --color never --install pinned ./latest",
+            "--color=never serve --install -- --install",
+        ] {
+            assert!(parse(&format!("sea-oracle {line}")).is_ok(), "{line}");
+        }
+        assert!(parse("sea-oracle serve model.gguf --install nightly").is_err());
+        assert!(
+            parse("sea-oracle serve model.gguf --install latest --engine-bin /bin/ls").is_err()
+        );
+    }
+
+    #[test]
+    fn serving_jobs_keep_nested_options_separate_from_foreground_options() {
+        let parse = |line: &str| parse_cli(line.split_whitespace().map(Into::into));
+        for command in [
+            "serve --color never job create lab model.gguf --install latest --dry-run",
+            "serve job update lab --ctx-size 8192",
+            "serve job update lab mlx-model --reset-options --engine mlx-lm",
+            "serve job list --json",
+            "serve job status lab --health --ca-cert ca.pem",
+            "serve job start lab",
+            "serve job stop lab",
+            "serve job restart lab",
+            "serve job logs lab --follow --lines 15",
+            "serve job enable lab",
+            "serve job disable lab",
+            "serve job remove lab",
+            "serve job _run --home /tmp/oracle lab",
+            "serve ./job",
+        ] {
+            assert!(parse(&format!("sea-oracle {command}")).is_ok(), "{command}");
+        }
+        assert!(parse("sea-oracle serve --port 1234 job list").is_err());
+        assert!(parse("sea-oracle serve job status lab --ca-cert ca.pem").is_err());
+        assert!(parse("sea-oracle serve job logs lab --lines 0").is_err());
+    }
+
+    #[test]
     fn the_colour_of_the_command_line_errors_follows_the_option() {
-        let color = |line: &str| color_of(line.split_whitespace().map(Into::into));
+        let color = |line: &str| color_of(line.split_whitespace());
         assert_eq!(
             color("sea-oracle analyse --color never"),
             clap::ColorChoice::Never
@@ -228,7 +404,14 @@ mod tests {
             color("sea-oracle analyse").unwrap(),
             clap::ColorChoice::Auto
         );
-        for command in ["analyse", "download", "verify", "update", "seed"] {
+        for command in [
+            "analyse",
+            "download",
+            "verify",
+            "update",
+            "seed",
+            "serve ./local",
+        ] {
             let line = format!("sea-oracle {command} --color never");
             assert_eq!(color(&line).unwrap(), clap::ColorChoice::Never);
         }

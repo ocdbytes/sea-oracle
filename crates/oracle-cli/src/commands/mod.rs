@@ -7,6 +7,7 @@
 pub(crate) mod analyse;
 pub(crate) mod download;
 pub(crate) mod seed;
+pub(crate) mod serve;
 pub(crate) mod update;
 pub(crate) mod verify;
 
@@ -68,6 +69,9 @@ pub(crate) enum Command {
     /// them. A repo is seeded only when its licence is Apache-2.0 or MIT
     /// and it is not gated.
     Seed(seed::Args),
+
+    /// Serve a model already on disk, or configure local client harnesses
+    Serve(Box<serve::Args>),
 }
 
 /// Runs `command`.
@@ -75,13 +79,17 @@ pub(crate) enum Command {
 /// # Errors
 ///
 /// Returns the error of the command.
-pub(crate) fn run(command: &Command) -> Result<()> {
+pub(crate) fn run(
+    command: &Command,
+    cancellation: Option<&oracle_core::serve::Cancellation>,
+) -> Result<()> {
     match command {
         Command::Analyse(args) => analyse::run(args),
         Command::Download(args) => download::run(args),
         Command::Verify(args) => verify::run(args),
         Command::Update(args) => update::run(args),
         Command::Seed(args) => seed::run(args),
+        Command::Serve(args) => serve::run(args, cancellation),
     }
 }
 

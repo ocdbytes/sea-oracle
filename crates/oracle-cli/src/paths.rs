@@ -170,6 +170,28 @@ pub(crate) fn expand(text: &str) -> PathBuf {
     expand_with(text, env)
 }
 
+/// Expands a literal `~` component without trimming or resolving symlinks.
+pub(crate) fn expand_os(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+
+    if path.as_os_str().is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "A path cannot be empty",
+        ));
+    }
+    if let Ok(rest) = path.strip_prefix("~") {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or_else(|| {
+                Error::new(ErrorKind::NotFound, "Expanding ~ requires an absolute HOME")
+            })?;
+        return Ok(home.join(rest));
+    }
+    std::path::absolute(path)
+}
+
 /// Does the work of [`expand`]. `env` returns the value of an environment
 /// variable.
 fn expand_with(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {

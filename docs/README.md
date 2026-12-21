@@ -10,6 +10,8 @@ This folder is the user guide. Each command has one page.
 | [`verify`](verify.md) | Check downloaded files and optionally repair failures |
 | [`update`](update.md) | Fetch the files that changed on Hugging Face |
 | [`seed`](seed.md) | Upload downloaded builds to other peers by BitTorrent |
+| [`serve`](serve.md) | Run a local inference server or configure client harnesses |
+| [`serve job`](serve-jobs.md) | Manage model servers with the OS user service manager |
 | [Files on your machine](files.md) | What `sea-oracle` writes, and where |
 | [Development](development.md) | The project layout, the checks and the workflows |
 
@@ -18,7 +20,8 @@ This folder is the user guide. Each command has one page.
 Run `sea-oracle download` to choose a build for this machine. Use `analyse`
 when you want a full report or need to set custom memory limits. After
 downloading, use `verify` to check or repair files, `update` to fetch upstream
-changes, or `seed` to share by BitTorrent.
+changes, or `seed` to share by BitTorrent. Use `serve` to run a downloaded
+GGUF or MLX-LM model.
 
 ## Options of every command
 
@@ -52,7 +55,7 @@ Give the same location to each of them.
 
 - [`models.md`](../models.md) holds the model list and every rule that the
   tool applies, with sources. Section 12 has the memory rules. Section 13 has
-  the rules of `download`, `verify`, `update` and `seed`.
+  the rules of `download`, `verify`, `update`, `seed` and `serve`.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) explains how to add a model or an
   engine.
 - [`AGENTS.md`](../AGENTS.md) gives the same instructions to coding agents.

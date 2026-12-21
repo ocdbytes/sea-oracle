@@ -25,6 +25,8 @@
 //! - [`update`] compares that record with the files on Hugging Face now.
 //! - [`popularity`] fetches the current likes of the repos from Hugging Face,
 //!   and falls back to the numbers of the catalogue.
+//! - [`serve`] validates local model launches, manages engine installations,
+//!   and plans and applies client harness settings.
 //!
 //! The crate prints nothing and reads no command line. `oracle-cli` does
 //! both. A download runs `curl`, which draws nothing: the crate reports the
@@ -46,6 +48,7 @@ pub mod installed;
 pub mod mirror;
 pub mod popularity;
 pub mod select;
+pub mod serve;
 pub mod store;
 pub mod torrent;
 mod units;

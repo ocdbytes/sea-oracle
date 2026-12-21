@@ -1890,3 +1890,93 @@ Limits:
 - **Not tested.** A change of the window size while the screen is open. The
   screen of `seed` with `--minutes` and with `d`. Linux.
 
+### 13.13 Serving a downloaded model
+
+Serving has its own engine registry, not the compatibility table of section
+11.12. A regular `.gguf` file with GGUF magic uses llama.cpp; pass the first
+shard of a split build and keep its lexical filename. A directory with
+`config.json` and top-level `model*.safetensors` files uses MLX-LM. The
+config needs a string `model_type` and cannot name custom model code. No
+model is fetched, converted, selected from a saved analysis, or searched for.
+
+- Managed [llama.cpp b13368](https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/b13368)
+  (source `7b923e60af99239b876f33c192b736623ab573cf`) covers macOS arm64 Metal
+  and Linux x86-64 and arm64 CPU. It requires the upstream platform runtime.
+  A trusted external executable can serve other configurations if its
+  `--help` advertises the required flags.
+- Managed [MLX-LM 0.32.2](https://github.com/ml-explore/mlx-lm/releases/tag/v0.32.2)
+  uses native CPython 3.12 and Metal on macOS 15+ arm64. Only the configured
+  alias and text chat are served. The adapter checks the Host, Origin,
+  route and request framing before letting the compatible upstream server parse
+  the body. It does not expose model selection, adapters or draft models.
+
+Plain `--install` uses fixed, locally pinned artifact digests. Explicit
+`--install latest` instead resolves the official stable GitHub release and
+its binary build for llama.cpp, or the official PyPI release and its
+compatible wheels for MLX-LM. This mode verifies upstream-provided SHA-256
+digests and keeps resolved versions separate from the pinned channel.
+The latest llama.cpp must advertise the flags of the requested launch, and
+latest MLX-LM must pass the adapter compatibility check. There is no silent
+fallback if the published release cannot be used.
+
+Both channels stage on the destination filesystem, verify the artifacts and
+native runtime, and publish the finished engine under the Oracle home.
+An installation is reused only with its completion record and required
+runtime files. Neither channel executes upstream install scripts or changes
+system packages. Without `--install`, only llama.cpp can fall back to an
+external executable on absolute `PATH` entries. A dry run reads validation
+inputs and installation state only; it does not resolve latest online.
+
+`serve` replaces its foreground process with the engine; the engine owns
+the exit status and signals after startup. The default origin is loopback
+HTTP. Direct Wi-Fi requires a specific RFC1918 address, TLS and private
+API key and TLS key files. Tailscale HTTPS is configured by the operator
+and proxies to authenticated llama.cpp on loopback HTTP. The proxy
+preserves the incoming Host header, so the operator supplies the exact
+HTTPS `.ts.net` origin with `--tailscale-url`. It does not permit a
+wildcard or change the bind address. Neither LAN recipe supports MLX-LM.
+llama.cpp launches do not use ambient user configuration and refuse a
+system configuration that could change the launch policy. The engine
+reads the validated API keys, not a subsequently rotated path. The
+MLX-LM adapter limits connection count and request read time separately
+from inference concurrency.
+A llama.cpp context budget is total across slots, not a
+measured usable capacity; client budgets are entered separately.
+
+`serve local setup` plans local Claude Code, Pi or OMP changes without
+contacting the server. After terminal approval, it locks, rechecks all
+originals, stages the outputs and rechecks them again before publishing.
+Existing files are exchanged atomically, keeping the displaced file and
+its access controls for conflict checks and rollback. A failed or
+interrupted batch restores prior settings when this does not discard
+an independent edit; otherwise Oracle reports the retained recovery file.
+This is not a multi-file transaction across crashes or power loss.
+Existing different providers are not replaced. Only environment variable **names** are
+written or shown. A provided Wi-Fi CA is used in the printed launch
+wrappers, not installed as system trust. See the [serve guide](docs/serve.md)
+for commands, options and limitations.
+
+### 13.14 OS-managed serving jobs
+
+`serve job` keeps private, versioned per-job definitions and uses the
+user's launchd or systemd manager to start and supervise the server.
+It does not run its own daemon. Saving a job does not start it or enable
+login startup. Start and stop do not change login policy. Only an
+explicit `enable` changes that policy, without requiring administrator
+privileges or enabling a user manager before login.
+
+A job records the validated launch settings and an exact version and
+identity of the installed engine. Installation is only an approved
+create or update action. Startup revalidates that identity and the
+original serving restrictions, including credential files, without
+resolving versions online, installing engines or downloading weights.
+Keys are not stored in the service definition.
+
+Status comes from the supervisor, scoped to the recorded job identity.
+An optional bounded `/health` request checks the validated backend
+origin separately, without credentials, proxies or redirects. Neither
+an active process nor a successful health response proves inference
+works. An unknown, unreachable or independently changed service
+definition is not treated as an owned stopped job. See the
+[job guide](docs/serve-jobs.md) for lifecycle, recovery and log limits.
+
