@@ -43,16 +43,16 @@ macro_rules! out {
 }
 
 mod commands;
-mod format;
-mod live;
 mod paths;
 mod progress;
-mod style;
 mod terminal;
+
+use oracle_tui::{format, live, style};
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 
@@ -67,8 +67,18 @@ struct Cli {
     #[arg(long, global = true, value_name = "WHEN", default_value_t)]
     color: clap::ColorChoice,
 
+    /// Use line-oriented commands and prompts, without full-screen views
+    #[arg(long, global = true)]
+    no_tui: bool,
+
     #[command(subcommand)]
     command: commands::Command,
+}
+
+static NO_TUI: OnceLock<bool> = OnceLock::new();
+
+fn interactive() -> bool {
+    !NO_TUI.get().copied().unwrap_or_default() && oracle_tui::available()
 }
 
 /// Ends the program after a failed write to standard output.
@@ -152,14 +162,14 @@ fn join_install_channel(args: impl IntoIterator<Item = OsString>) -> Vec<OsStrin
         };
         let is_serve = arg == "serve";
         let separate_color = arg == "--color";
-        let inline_color = arg.as_encoded_bytes().starts_with(b"--color=");
+        let inline_global = arg.as_encoded_bytes().starts_with(b"--color=") || arg == "--no-tui";
         joined.push(arg);
         if is_serve {
             break;
         }
         if separate_color {
             joined.extend(args.next());
-        } else if !inline_color {
+        } else if !inline_global {
             joined.extend(args);
             return joined;
         }
@@ -225,8 +235,6 @@ fn run(command: &commands::Command) -> commands::Result<()> {
             cancellation.check()?;
             return result;
         }
-        // Setup installs its cooperative handler only after approval. Until
-        // then the line prompt must remain interruptible with default signals.
     } else {
         restore_terminal_at_the_end();
     }
@@ -236,6 +244,7 @@ fn run(command: &commands::Command) -> commands::Result<()> {
 fn main() -> ExitCode {
     let cli = parse_cli(std::env::args_os()).unwrap_or_else(|error| error.exit());
     style::init(cli.color);
+    let _ = NO_TUI.set(cli.no_tui);
     match run(&cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         // The screen or the prompt said what was left undone.
@@ -360,6 +369,9 @@ mod tests {
             "serve job update lab --ctx-size 8192",
             "serve job update lab mlx-model --reset-options --engine mlx-lm",
             "serve job list --json",
+            "serve job",
+            "serve --no-tui job",
+            "serve job ui",
             "serve job status lab --health --ca-cert ca.pem",
             "serve job start lab",
             "serve job stop lab",
@@ -376,6 +388,20 @@ mod tests {
         assert!(parse("sea-oracle serve --port 1234 job list").is_err());
         assert!(parse("sea-oracle serve job status lab --ca-cert ca.pem").is_err());
         assert!(parse("sea-oracle serve job logs lab --lines 0").is_err());
+    }
+
+    #[test]
+    fn no_tui_is_global_and_preserves_serve_install_parsing() {
+        for line in [
+            "sea-oracle --no-tui serve model.gguf --install latest",
+            "sea-oracle download --no-tui",
+            "sea-oracle serve job list --json --no-tui",
+        ] {
+            let cli = parse_cli(line.split_whitespace().map(Into::into)).unwrap();
+            assert!(cli.no_tui, "{line}");
+        }
+        let default = parse_cli(["sea-oracle", "download"].into_iter().map(Into::into)).unwrap();
+        assert!(!default.no_tui);
     }
 
     #[test]

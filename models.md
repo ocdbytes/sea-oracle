@@ -1015,12 +1015,11 @@ The screen has four parts:
 | Details | The build under the cursor: the repo id, the file with its format, file count and size, how it runs with its memory and engines, the model's category and likes with their source (section 13.9), and its credibility and publisher status |
 | Keys | The keys of the table below |
 
-A row of the list shows the repo id, the size and how the build runs. A window
-of 100 columns or more also shows the file name of the build. The row under
-the cursor is highlighted. The screen needs a window of 72 columns and 17
-rows. A smaller window shows only that, and takes only `q` and Esc, so no
-key acts on a list that is not shown. A window that grows shows the rows
-above the cursor, and no empty rows below the end of the list.
+Each row identifies the model, build, disk size and fit. Compact rows omit
+the publisher prefix, not the build variant. The screen highlights the
+cursor. It needs at least 60 columns and 12 rows. Smaller windows do not
+accept actions on the hidden list. Wide windows can show details beside
+the list; in short windows, `i` opens details separately.
 
 | Key | Effect |
 |---|---|
@@ -1028,7 +1027,9 @@ above the cursor, and no empty rows below the end of the list.
 | Space | Select or deselect the build under the cursor |
 | `e`, `s`, `a` | Apply the essential, supported or all preset to shown builds, selecting the first shown build of each eligible model. Hidden selections stay. |
 | `n` | Deselect everything, including hidden selections |
-| `u` | Show the next use case. Builds outside that use case are deselected. |
+| `z` | Undo the previous selection change |
+| `i`, `?` | Show details or shortcut help |
+| `u` | Show the next use case without changing existing selections |
 | `/` | Search repo ids, build names and files as you type, without regard to case. Enter keeps the filter, Esc cancels, and an empty search clears it. |
 | `f` | Toggle showing only builds that fit natively in memory. Like search, it does not remove existing selections. |
 | `l` | Edit the download location. Enter accepts, Esc cancels. A leading `~` is the home folder. |
@@ -1036,21 +1037,23 @@ above the cursor, and no empty rows below the end of the list.
 | `q` or Esc | Leave without a download |
 | Ctrl-C | Stop the command, also while the location is edited. It exits with code 130, as Ctrl-C does at a prompt and on the live screen. |
 
-Enter makes the check of section 13.4 for the selection and the location:
-the free space for the bytes still to write, the largest file of a FAT
-file system, a file in the place of the location, and a record that cannot
-be read. With a problem, the screen stays open and the `Selected` line
-shows it in red until the next key, so the selection is not lost. Before
-that, the line says `more than the free space` when the size of the
-selection is larger than the free space, without a look at the files that
-are already there.
+Enter opens Review. It checks the actual plan and destination as in section
+13.4, considering files already there. It shows the blocker without
+discarding the selection. The user can remove a build, go back to edit the
+destination, or change permitted transport and token options before starting.
+Review includes hidden selections and discloses torrent uploads and address
+visibility. It shows the highlighted build's full filename and where to
+request access for a gated repo. Esc returns to Browse without starting.
+`--yes` skips confirmation but leaves a blocked plan editable; `--dry-run`
+prints the plan and stops.
 
-The review shows the selected builds, location, estimated bytes still to
-write, gated repos and the transport, including any uploads to peers. It
-asks before starting unless `--yes` was given. Declining returns to the
-picker with the same choices. For a successful download, the command
-prints local model paths and a launch command where supported; it does
-not load the files.
+`--no-tui` uses line-oriented selection and review. If input or output is
+not a terminal, use a preset or resume a detected stopped download. Pass
+`--yes` to fetch without prompts; a dry run does not need it. On success,
+the command prints the result, local model paths and launch instructions
+where supported. For a split GGUF the example uses the first shard, and an
+outdated memory fit does not produce a launch example. It does not start
+inference.
 
 ### 13.4 How a file is fetched
 
@@ -1126,15 +1129,16 @@ not load the files.
   milliseconds. A location whose lock is held has a download that runs, and
   is not offered as stopped. Writing the empty file after a no takes the
   lock as well.
-- **A download that was stopped.** Before it fetches, `download` writes the
-  repo id and the name of each selected build to `download.pending` in the
-  location, and the location to `last-location` in `SEA_ORACLE_HOME`, as an
-  absolute path, so that a run from another folder finds it. A relative
+- **A download that was stopped.** Before it fetches, `download` writes
+  the repo id and name of each selected build to `download.pending` in the
+  location, and its absolute path to `last-location` in `SEA_ORACLE_HOME`,
+  so that a run from another folder finds it. It creates the home if needed
+  and reports a failure to save the location before fetching. A relative
   `--dir` is taken from the current folder. It removes `download.pending`
-  when no file failed. A run without a preset
-  looks for that file first, in the location of the options and, without
-  `--dir` and `--disk`, in the location of the last download. When it is
-  there, the command names the builds and asks whether to review them. The
+  when no file failed. A run without a preset looks for that file first, in
+  the location of the options and, without `--dir` and `--disk`, in the
+  location of the last download. On a terminal, the command names the builds
+  and asks whether to review them. The
   answer is `y`, `yes`, `n` or `no` in any case, or an empty line for yes;
   another answer is asked again, and the end of the input ends the command
   without an answer. With yes or `--yes`, these builds are the selection and
@@ -1803,31 +1807,32 @@ Limits:
 
 ### 13.12 The live screen of `download` and `seed`
 
-On a terminal, `download` shows a screen while it fetches files, and `seed`
-while it seeds. The code is in `crates/oracle-cli/src/live.rs`.
+On a terminal, `download` shows Transfer while it fetches files, and `seed`
+shows Seed while it seeds. Both are views in `crates/oracle-tui`. They use
+a compact branded title, and print received event lines in original order
+when they close. The scrollable events view does not change the operation.
 
-**It is only a view.** The commands print the same lines as without it. A
-line goes to the lower part of the screen in place of the terminal, and the
-progress line and the state of `seed` go to the upper part. When the screen
-closes, the lines are printed to the terminal in their order.
-
-| Part | Content |
-|---|---|
-| Upper left | The logo, in cyan |
-| Upper right | The command, the device and the location, what is being done, and for `download` a bar with the bytes done, the speed, the time left and the peers of a torrent |
-| Lower part | The last lines that the command printed |
-| Last row | The keys |
+Transfer shows its phase, build and overall transfer progress. Seed says
+what the torrent index will see before asking it, then opens its screen.
+It shows session totals and, for the chosen torrent, the matching checked
+files and live peers. Without `--minutes`, checked torrents can upload while
+others prepare; totals stay live after detaching. With `--minutes`, uploads
+start after preparation and are limited to the requested time. The screens
+do not attribute torrent uploads to individual files. Numeric peer addresses
+are hidden until the user reveals them and are never printed in the replayed
+events or the shell summary.
 
 | Key | Effect |
 |---|---|
 | `q` or Ctrl-C | Stop the command |
-| `d` | Detach: close the screen. The command goes on and prints its lines to the terminal. |
+| `d` | Close the screen, continue the operation and print to the terminal |
+| `v` | Toggle the scrollable events view |
+| Tab / Shift-Tab | Switch Seed panes |
+| `a` | Reveal or hide numeric Seed peer addresses |
 
-`q` and `d` count in both cases, and only without Ctrl or Alt.
-
-**When there is a screen.** The output and the input are a terminal, `TERM`
-is not `dumb`, the window has at least 50 columns and 14 rows, and `--plain`
-is not given. A window of less than 72 columns or 22 rows has no logo. The
+**When there is a screen.** Input and output are terminals, `TERM` is not
+`dumb`, the window is at least 50 columns and 14 rows, and neither `--no-tui`
+nor `--plain` is given. The compact mark is omitted in narrow windows. The
 size is read again for each drawing, at most ten times a second.
 
 **Stop.** The terminal is in raw mode while the screen is open, so Ctrl-C is
@@ -1837,10 +1842,9 @@ every process of the process group, which is what the terminal does for
 Ctrl-C without a screen ([POSIX, `kill`](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/kill.html):
 a process id of 0 means the process group of the caller). `download` and its
 `curl` end as they do without a screen: a partial file stays and the next
-run continues it. `seed` ends its session and exits with code 0 once it
-seeds, because that is how it ends. While it still checks the files and
-waits for file lists, it has done nothing yet, and exits with code 130 as
-`download` does. The signal
+run continues it. `seed` ends its session and exits with code 0 if seeding
+has started, even if some torrents are still preparing. Before any torrent
+starts seeding it exits with code 130, as `download` does. The signal
 is sent with `sh -c 'kill -INT 0'`, because `kill` is built into the shell
 and the program of that name is not on every system. When no shell can be
 run, or the command still runs 10 seconds later, the program exits with code
@@ -1971,6 +1975,14 @@ create or update action. Startup revalidates that identity and the
 original serving restrictions, including credential files, without
 resolving versions online, installing engines or downloading weights.
 Keys are not stored in the service definition.
+
+Bare `serve job` opens the dashboard on a terminal, or lists jobs with
+`--no-tui` or nonterminal input/output. The dashboard operates on the same
+native jobs as the line commands. An action applies only to the definition
+selected when Actions opened. If it was removed, edited or replaced under
+the same name, the action is refused; reopen Actions to review the current
+job. Closing the dashboard leaves jobs running. It shows process state
+separately from HTTP readiness and tails only the chosen job's logs.
 
 Status comes from the supervisor, scoped to the recorded job identity.
 An optional bounded `/health` request checks the validated backend

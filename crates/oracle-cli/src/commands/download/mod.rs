@@ -12,8 +12,9 @@
 //! read.
 
 mod launch;
-pub(super) mod screen;
+mod plain_pick;
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -30,10 +31,10 @@ use oracle_core::mirror::{self, Mirror};
 use oracle_core::popularity::{Popularity, Refresh};
 use oracle_core::select::{self, Candidate, Preset, UseCase};
 use oracle_core::store::{Device, SavedList, StoreError};
+use oracle_tui::tui::{Screen, single_line};
+use oracle_tui::{browse, review as review_screen};
 
-use super::{
-    Result, failed_files, needs_login, not_a_folder, obstacle_text, obtain_token, refusal,
-};
+use super::{Result, failed_files, needs_login, not_a_folder, obtain_token, refusal};
 use crate::format::{file_size, gib, plural, with_causes};
 use crate::progress::Meter;
 use crate::style::{Style, paint};
@@ -213,6 +214,23 @@ impl Job<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Transport {
+    torrent: bool,
+    upload: bool,
+    token: bool,
+}
+
+impl From<&Args> for Transport {
+    fn from(args: &Args) -> Self {
+        Self {
+            torrent: !args.no_torrent,
+            upload: !args.no_seed,
+            token: args.with_hf_token,
+        }
+    }
+}
+
 /// The advice of a refusal of the location.
 const OTHER_LOCATION: &str = " Choose another one with --dir or --disk.";
 
@@ -245,30 +263,47 @@ fn find_mirrors(jobs: &mut [Job<'_>]) -> bool {
     true
 }
 
-/// Returns why the plan of the builds of `candidates` that `selected` marks
-/// would stop at the location `root`, as sentences. Enter in the selection
-/// screen makes this check, so that the screen stays open with the reason.
-fn plan_problems(
-    candidates: &[Candidate<'_>],
-    selected: &[bool],
-    root: &Path,
-    torrent: bool,
-) -> Vec<String> {
-    let planned = match not_a_folder(root) {
-        Some(problem) => Err(problem.into()),
-        None => Installed::load(root)
-            .map_err(Into::into)
-            .and_then(|installed| jobs(candidates, selected, root, &installed, torrent)),
-    };
-    match planned {
-        Ok(jobs) => job_problems(&jobs, root),
-        Err(error) => {
-            // An error as a sentence: with a capital letter and a full stop.
-            let text = with_causes(&*error);
-            let mut chars = text.chars();
-            let first = chars.next().map(|c| c.to_uppercase().to_string());
-            vec![format!("{}{}.", first.unwrap_or_default(), chars.as_str())]
+struct Plan<'a> {
+    jobs: Vec<Job<'a>>,
+    bytes: u64,
+    needed: u64,
+    free: Option<Gib>,
+    refused: Option<String>,
+    gated_missing: bool,
+}
+
+impl<'a> Plan<'a> {
+    fn load(
+        candidates: &[Candidate<'a>],
+        selected: &[bool],
+        root: &Path,
+        torrent: bool,
+    ) -> Result<Self> {
+        if let Some(problem) = not_a_folder(root) {
+            return Err(problem.into());
         }
+        let installed = Installed::load(root)?;
+        let jobs = jobs(candidates, selected, root, &installed, torrent)?;
+        let bytes = jobs.iter().map(Job::bytes).sum();
+        let needed = jobs.iter().map(|job| job.to_write(root)).sum();
+        let free = hardware::free_disk(root);
+        let mut sizes = Vec::new();
+        let mut gated_missing = false;
+        for job in &jobs {
+            for file in job.missing() {
+                sizes.push(file.bytes());
+                gated_missing |= job.candidate.model().is_gated();
+            }
+        }
+        let refused = refusal(root, &sizes, needed, free, "");
+        Ok(Self {
+            jobs,
+            bytes,
+            needed,
+            free,
+            refused,
+            gated_missing,
+        })
     }
 }
 
@@ -306,50 +341,35 @@ fn jobs<'a>(
         .collect()
 }
 
-/// Returns why the location `root` cannot take the files that `jobs` still
-/// fetch, as sentences. The selection screen and the plan use it.
-fn job_problems(jobs: &[Job<'_>], root: &Path) -> Vec<String> {
-    let sizes: Vec<u64> = jobs
-        .iter()
-        .flat_map(Job::missing)
-        .map(Transfer::bytes)
-        .collect();
-    let needed = jobs.iter().map(|job| job.to_write(root)).sum();
-    let limit = hardware::mount_of(root).and_then(|mount| mount.file_limit());
-    download::obstacles(&sizes, needed, hardware::free_disk(root), limit)
-        .into_iter()
-        .map(obstacle_text)
-        .collect()
-}
-
 /// Prints the builds that will be downloaded, their size, the device they
 /// were chosen for and the location.
-fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>, remaining: u64) {
-    let total: u64 = jobs.iter().map(Job::bytes).sum();
+fn print_plan(plan: &Plan<'_>, device: &Device, root: &Path) {
     let label = |text: &str| paint(Style::DIM, format!("{text:<9} "));
     outln!(
         "{}{}",
         label("Download"),
         paint(
             Style::BOLD,
-            format!("{}, {}", plural(jobs.len(), "build"), gib(total))
+            format!("{}, {}", plural(plan.jobs.len(), "build"), gib(plan.bytes))
         )
     );
     outln!(
         "{}{}",
         label("Remaining"),
-        paint(Style::BOLD, file_size(remaining))
+        paint(Style::BOLD, file_size(plan.needed))
     );
     outln!("{}{}", label("For"), device_summary(device));
-    let free = free.map_or_else(String::new, |free| format!("  {free:.1} GiB free"));
+    let free = plan
+        .free
+        .map_or_else(String::new, |free| format!("  {free:.1} GiB free"));
     outln!(
         "{}{}{}",
         label("Location"),
-        paths::display(root),
+        single_line(&paths::display(root)),
         paint(Style::DIM, free)
     );
     outln!();
-    for job in jobs {
+    for job in &plan.jobs {
         let (model, build) = (job.candidate.model(), job.candidate.build());
         let mark = if model.is_essential() {
             paint(Style::YELLOW, "*")
@@ -389,11 +409,11 @@ fn print_plan(jobs: &[Job<'_>], device: &Device, root: &Path, free: Option<Gib>,
 /// Says, before the torrent index is asked, what it and the peers learn.
 ///
 /// Says Hugging Face is the only transport when no job will ask the index.
-fn print_transport(jobs: &[Job<'_>], args: &Args) {
-    let asking = if args.no_torrent {
-        0
-    } else {
+fn print_transport(jobs: &[Job<'_>], transport: Transport, dry_run: bool) {
+    let asking = if transport.torrent {
         jobs.iter().filter(|job| job.asks_index()).count()
+    } else {
+        0
     };
     if asking == 0 {
         outln!(
@@ -402,12 +422,12 @@ fn print_transport(jobs: &[Job<'_>], args: &Args) {
         );
         return;
     }
-    let when = if args.dry_run {
+    let when = if dry_run {
         "A download asks"
     } else {
         "When it starts, the download asks"
     };
-    let upload = if !args.no_seed {
+    let upload = if transport.upload {
         "While a torrent runs, this machine also uploads to the peers; --no-seed turns that \
          off."
     } else {
@@ -460,6 +480,10 @@ fn print_torrents(jobs: &[Job<'_>], answered: bool) {
 /// Builds, each given as its repo id and its name.
 type Builds = Vec<(String, String)>;
 
+fn prompts_available() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
 /// Finds a download that was stopped before it was complete, and asks
 /// whether to review it. Returns its location and builds for the review.
 /// The download is confirmed separately after the plan is shown.
@@ -472,11 +496,12 @@ type Builds = Vec<(String, String)>;
 /// # Errors
 ///
 /// Returns an error when the location is not known, the answer cannot be
-/// read, or the input is not a terminal and `--yes` is not given.
+/// read, or confirmation is required but the prompts are unavailable.
 fn stopped_download(
     args: &Args,
     home: &Path,
     location: &Path,
+    can_prompt: bool,
 ) -> Result<Option<(PathBuf, Builds)>> {
     let mut places = vec![location.to_owned()];
     if args.location == paths::Location::default()
@@ -484,7 +509,7 @@ fn stopped_download(
     {
         // The bytes of the path, as they were written: also a name that is
         // not UTF-8, or that ends with a space.
-        let last = PathBuf::from(std::ffi::OsString::from_vec(last));
+        let last = PathBuf::from(OsString::from_vec(last));
         if !last.as_os_str().is_empty() && !places.contains(&last) {
             places.push(last);
         }
@@ -501,15 +526,18 @@ fn stopped_download(
         outln!(
             "A download of {} to {} was stopped before it was complete:",
             plural(builds.len(), "build"),
-            paths::display(&place)
+            single_line(&paths::display(&place))
         );
         for (model, build) in &builds {
             outln!("  {model}  {build}");
         }
-        if !args.yes && !io::stdin().is_terminal() {
+        if args.yes || (args.dry_run && !can_prompt) {
+            return Ok(Some((place, builds)));
+        }
+        if !can_prompt {
             return Err("pass --yes to continue the download that was stopped".into());
         }
-        if args.yes || confirm("Review this download?", true)? {
+        if confirm("Review this download?", true)? {
             return Ok(Some((place, builds)));
         }
         forget_stopped(&place, args.dry_run);
@@ -609,15 +637,26 @@ fn fetch_from_torrent<'a>(
             if upload { "" } else { ", no upload" }
         ))
     );
-    // Until peers are connected, the line says what the client waits for.
-    meter.note("asking peers for the file list".to_owned());
+    live::phase("Preparing BitTorrent");
+    meter.note("preparing BitTorrent".to_owned());
     let results = download::fetch_by_torrent(
         mirror.magnet(),
         &wanted,
         &staging,
         &stored,
         upload,
-        |progress| meter.report(progress),
+        |progress| {
+            match progress {
+                Progress::Peers(0) => {
+                    live::phase("Waiting for peers");
+                }
+                Progress::Peers(_) => {
+                    live::phase("Downloading via BitTorrent");
+                }
+                _ => {}
+            }
+            meter.report(progress);
+        },
     );
     let results = match results {
         Ok(results) => results,
@@ -683,10 +722,16 @@ fn fetch_small(
         together.len(),
         paint(Style::DIM, file_size(bytes))
     );
-    let results = download::fetch_all(together, token, |progress| {
-        if let Progress::Received(bytes) = progress {
+    live::phase("Downloading small files via HTTPS");
+    let results = download::fetch_all(together, token, |progress| match progress {
+        Progress::Received(bytes) => {
+            live::phase("Downloading small files via HTTPS");
             meter.received_small(bytes);
         }
+        Progress::Checking => {
+            live::phase("Verifying files");
+        }
+        _ => {}
     })?;
     let (mut done, mut there, mut done_bytes, mut login) = (0, 0, 0, 0);
     let mut errors = Vec::new();
@@ -747,6 +792,7 @@ fn execute(
     let mut login = false;
     for (position, job) in jobs.iter().enumerate() {
         let (model, build) = (job.candidate.model().id(), job.candidate.build().file());
+        live::phase("Preparing build");
         live::stage(vec![
             format!("Build {} of {}", position + 1, jobs.len()),
             model.to_owned(),
@@ -784,6 +830,7 @@ fn execute(
                 file_name(transfer),
                 paint(Style::DIM, file_size(transfer.bytes()))
             );
+            live::phase("Downloading via HTTPS");
             let result = download::fetch(transfer, token, |progress| meter.report(progress));
             match result {
                 Ok(Outcome::AlreadyPresent) => {
@@ -915,68 +962,193 @@ fn print_gated_notice(jobs: &[Job<'_>], with_token: bool) {
     outln!("{}", paint(Style::YELLOW, text));
 }
 
-/// Opens the picker, then reviews the selected files on the normal terminal
-/// so the plan can show complete repo names, paths, and access links.
-fn pick_and_fetch(
+/// Resolve a typed destination without trimming characters belonging to it.
+fn edited_destination(text: &OsStr) -> PathBuf {
+    let path = PathBuf::from(text);
+    if let Some(text) = text.to_str() {
+        if let Some(rest) = text.strip_prefix("~/") {
+            return paths::expand("~").join(rest.trim_start_matches('/'));
+        }
+        if text == "~" {
+            return paths::expand("~");
+        }
+    }
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+fn bypass_review(args: &Args, plan: &Result<Plan<'_>>) -> bool {
+    args.dry_run || (args.yes && plan.as_ref().is_ok_and(|plan| plan.refused.is_none()))
+}
+
+/// Keep Browse and Review in the same alternate screen, returning to plain
+/// output for the token prompt and the result.
+fn pick_and_fetch<'a>(
     args: &Args,
     home: &Path,
     location: &Path,
     catalogue: &Catalogue,
     device: &Device,
-    candidates: Vec<Candidate<'_>>,
+    candidates: Vec<Candidate<'a>>,
+    resumed: Option<Vec<bool>>,
 ) -> Result<()> {
-    let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
-    if dumb || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("the selection screen needs a terminal; \
-                    pass --essential, --supported or --all"
-            .into());
-    }
     let cache = paths::likes(home);
     let popularity = Popularity::load(&cache);
-    let mut refresh = if args.dry_run {
-        None
-    } else {
-        Refresh::start(catalogue, &cache, popularity.as_ref())
-    };
-    let shown = paths::display(location);
-    let resolve = |text: &str| {
-        if text == shown {
+    let mut refresh = None;
+    let mut refresh_started = false;
+    let editable = location.to_str().map_or_else(
+        || location.as_os_str().to_owned(),
+        |_| paths::display(location).into(),
+    );
+    let resolve = |text: &OsStr| {
+        if text == editable.as_os_str() {
             location.to_owned()
         } else {
-            paths::expand(text)
+            edited_destination(text)
         }
     };
-    let free = |text: &str| hardware::free_disk(&resolve(text));
-    let problems = |text: &str, candidates: &[Candidate<'_>], selected: &[bool]| {
-        plan_problems(candidates, selected, &resolve(text), !args.no_torrent)
-    };
-    let mut state = screen::State::new(
+    let free = |text: &OsStr| hardware::free_disk(&resolve(text));
+    let mut state = browse::State::new(
         candidates,
         args.usecase,
         &device_summary(device),
-        &shown,
+        &editable,
         popularity,
     );
-
+    let mut on_review = resumed.is_some();
+    if let Some(selected) = resumed {
+        state.restore_selection(selected);
+    }
+    let mut terminal = Screen::open()?;
+    let mut transport = Transport::from(args);
     loop {
-        match screen::run(&mut state, free, problems, refresh.as_mut())? {
-            screen::Flow::Quit => {
-                outln!("{}", paint(Style::DIM, "Nothing was downloaded."));
-                return Ok(());
+        if !on_review {
+            match browse::run(&mut terminal, &mut state, free, &mut refresh, |cached| {
+                if args.dry_run || std::mem::replace(&mut refresh_started, true) {
+                    None
+                } else {
+                    Refresh::start(catalogue, &cache, cached)
+                }
+            })? {
+                browse::Flow::Quit => {
+                    drop(terminal);
+                    outln!("{}", paint(Style::DIM, "Nothing was downloaded."));
+                    return Ok(());
+                }
+                browse::Flow::Interrupt => {
+                    drop(terminal);
+                    outln!("{}", paint(Style::DIM, "Nothing was downloaded."));
+                    return Err(Interrupted.into());
+                }
+                _ => {}
             }
-            screen::Flow::Interrupt => {
+        }
+        let root = resolve(state.location());
+        let plan = Plan::load(
+            state.candidates(),
+            state.selected(),
+            &root,
+            transport.torrent,
+        );
+        if bypass_review(args, &plan) {
+            drop(terminal);
+            drop(refresh);
+            if let Some(jobs) = review(args, plan?, &root, device, transport, true)? {
+                return fetch(args, jobs, home, &root, device, transport);
+            }
+            return Ok(());
+        }
+        match review_interactively(&mut terminal, &mut state, &root, args, &mut transport, plan)? {
+            Interactive::Start(jobs) => {
+                drop(terminal);
+                drop(refresh);
+                return fetch(args, jobs, home, &root, device, transport);
+            }
+            Interactive::Back => {}
+            Interactive::Folder => {
+                state.apply(browse::Action::EditLocation, 1);
+            }
+            Interactive::Interrupted => {
+                drop(terminal);
                 outln!("{}", paint(Style::DIM, "Nothing was downloaded."));
                 return Err(Interrupted.into());
             }
-            _ => {}
         }
-        let root = resolve(state.location());
-        if let Some(jobs) = review(args, state.candidates(), state.selected(), &root, device)? {
-            drop(refresh);
-            return fetch(args, jobs, home, &root, device);
-        }
-        if args.dry_run {
-            return Ok(());
+        on_review = false;
+    }
+}
+
+enum Interactive<'a> {
+    Start(Vec<Job<'a>>),
+    Back,
+    Folder,
+    Interrupted,
+}
+
+fn review_interactively<'a>(
+    screen: &mut Screen,
+    state: &mut browse::State<'a>,
+    root: &Path,
+    args: &Args,
+    transport: &mut Transport,
+    plan: Result<Plan<'a>>,
+) -> Result<Interactive<'a>> {
+    let prepare = |state: &browse::State<'a>, transport: Transport| {
+        Plan::load(
+            state.candidates(),
+            state.selected(),
+            root,
+            transport.torrent,
+        )
+    };
+    let mut plan = plan;
+    let mut cursor = review_screen::Cursor::default();
+    loop {
+        let picks: Vec<_> = state
+            .picks()
+            .map(|(index, candidate, visible)| review_screen::Pick {
+                index,
+                repo: candidate.model().id(),
+                build: candidate.build().file(),
+                visible,
+                gated: candidate.model().is_gated(),
+            })
+            .collect();
+        let current = plan.as_ref().ok();
+        let error = plan.as_ref().err().map(|error| with_causes(&**error));
+        let location = state.location().to_string_lossy();
+        let view = review_screen::View {
+            picks: &picks,
+            location: &location,
+            sizes: current.map(|plan| (plan.bytes, plan.needed)),
+            free: current.and_then(|plan| plan.free),
+            problem: error
+                .as_deref()
+                .or_else(|| current.and_then(|plan| plan.refused.as_deref())),
+            gated_missing: current.is_some_and(|plan| plan.gated_missing),
+            torrent: transport.torrent
+                && current.is_some_and(|plan| plan.jobs.iter().any(Job::asks_index)),
+            upload: transport.upload,
+            token: transport.token,
+            can_toggle_torrent: !args.no_torrent,
+            can_toggle_upload: transport.torrent && !args.no_seed,
+        };
+        match review_screen::run(screen, &view, &mut cursor)? {
+            review_screen::Decision::Start => {
+                return Ok(Interactive::Start(plan?.jobs));
+            }
+            review_screen::Decision::Back => return Ok(Interactive::Back),
+            review_screen::Decision::Folder => return Ok(Interactive::Folder),
+            review_screen::Decision::Interrupted => return Ok(Interactive::Interrupted),
+            review_screen::Decision::Remove(index) => {
+                state.remove_pick(index);
+                plan = prepare(state, *transport);
+            }
+            review_screen::Decision::ToggleTorrent => {
+                transport.torrent = !transport.torrent;
+                plan = prepare(state, *transport);
+            }
+            review_screen::Decision::ToggleUpload => transport.upload = !transport.upload,
+            review_screen::Decision::ToggleToken => transport.token = !transport.token,
         }
     }
 }
@@ -985,44 +1157,34 @@ fn pick_and_fetch(
 /// torrent or transfer is started until the user confirms.
 fn review<'a>(
     args: &Args,
-    candidates: &[Candidate<'a>],
-    selected: &[bool],
+    plan: Plan<'a>,
     root: &Path,
     device: &Device,
+    transport: Transport,
+    can_prompt: bool,
 ) -> Result<Option<Vec<Job<'a>>>> {
-    if let Some(problem) = not_a_folder(root) {
-        return Err(problem.into());
-    }
-    let installed = Installed::load(root)?;
-    let jobs = jobs(candidates, selected, root, &installed, !args.no_torrent)?;
-    if jobs.is_empty() {
+    if plan.jobs.is_empty() {
         outln!(
             "{}",
             paint(Style::DIM, "No build matches. Nothing was downloaded.")
         );
         return Ok(None);
     }
-    let free_space = hardware::free_disk(root);
-    let needed = jobs.iter().map(|job| job.to_write(root)).sum();
-    print_plan(&jobs, device, root, free_space, needed);
-    print_transport(&jobs, args);
-    print_gated_notice(&jobs, args.with_hf_token);
+    print_plan(&plan, device, root);
+    print_transport(&plan.jobs, transport, args.dry_run);
+    print_gated_notice(&plan.jobs, transport.token);
 
-    let sizes: Vec<u64> = jobs
-        .iter()
-        .flat_map(Job::missing)
-        .map(Transfer::bytes)
-        .collect();
-    let refused = refusal(root, &sizes, needed, free_space, OTHER_LOCATION);
     if args.dry_run {
         outln!("{}", paint(Style::DIM, "Dry run: nothing was downloaded."));
-        return refused.map_or(Ok(None), |text| Err(text.into()));
     }
-    if let Some(text) = refused {
-        return Err(text.into());
+    if let Some(text) = plan.refused.as_deref() {
+        return Err(format!("{text}{OTHER_LOCATION}").into());
+    }
+    if args.dry_run {
+        return Ok(None);
     }
     if !args.yes {
-        if !io::stdin().is_terminal() {
+        if !can_prompt {
             return Err("pass --yes to download without a question".into());
         }
         if !confirm("Start the download?", false)? {
@@ -1030,7 +1192,7 @@ fn review<'a>(
             return Ok(None);
         }
     }
-    Ok(Some(jobs))
+    Ok(Some(plan.jobs))
 }
 
 /// Runs the command.
@@ -1048,12 +1210,14 @@ pub(crate) fn run(args: &Args) -> Result<()> {
     let device = saved.device();
     let mut candidates = select::candidates(&catalogue, &saved);
 
+    let use_tui = crate::interactive();
+    let can_prompt = prompts_available();
     let (root, selected) = if let Some(preset) = args.preset() {
         (
             location,
             select::preselect(&candidates, preset, args.usecase),
         )
-    } else if let Some((place, builds)) = stopped_download(args, &home, &location)? {
+    } else if let Some((place, builds)) = stopped_download(args, &home, &location, can_prompt)? {
         select::add_builds(&mut candidates, &catalogue, &builds);
         let selected = selection_of(&candidates, &builds);
         let left_out = builds.len() - selected.iter().filter(|s| **s).count();
@@ -1066,13 +1230,31 @@ pub(crate) fn run(args: &Args) -> Result<()> {
         }
         if !selected.contains(&true) {
             forget_stopped(&place, args.dry_run);
+        } else if use_tui && !args.dry_run && !args.yes {
+            return pick_and_fetch(
+                args,
+                &home,
+                &place,
+                &catalogue,
+                device,
+                candidates,
+                Some(selected),
+            );
         }
         (place, selected)
+    } else if use_tui {
+        return pick_and_fetch(args, &home, &location, &catalogue, device, candidates, None);
     } else {
-        return pick_and_fetch(args, &home, &location, &catalogue, device, candidates);
+        let Some(selected) = plain_pick::pick(&candidates, args.usecase)? else {
+            outln!("{}", paint(Style::DIM, "Nothing was downloaded."));
+            return Ok(());
+        };
+        (location, selected)
     };
-    if let Some(jobs) = review(args, &candidates, &selected, &root, device)? {
-        fetch(args, jobs, &home, &root, device)?;
+    let transport = Transport::from(args);
+    let plan = Plan::load(&candidates, &selected, &root, transport.torrent)?;
+    if let Some(jobs) = review(args, plan, &root, device, transport, can_prompt)? {
+        fetch(args, jobs, &home, &root, device, transport)?;
     }
     Ok(())
 }
@@ -1091,9 +1273,10 @@ fn fetch(
     home: &Path,
     root: &Path,
     device: &Device,
+    transport: Transport,
 ) -> Result<()> {
     curl::check()?;
-    let token = args.with_hf_token.then(obtain_token).transpose()?;
+    let token = transport.token.then(obtain_token).transpose()?;
     // The record is read again under the lock: another command may have changed
     // it.
     let _lock = installed::lock(root)?;
@@ -1116,11 +1299,24 @@ fn fetch(
         .iter()
         .map(|(m, b)| (m.as_str(), b.as_str()))
         .collect();
+    remember_location(home, root)?;
     download::save_pending(root, &[builds.as_slice(), &others].concat())?;
-    // The root is absolute, so the next run finds it from any folder.
-    let last = root.as_os_str().as_bytes();
-    let _ = oracle_core::write_atomic(&paths::last_location(home), last);
-    if !args.no_torrent && jobs.iter().any(Job::asks_index) {
+    let screen = if args.plain || !crate::interactive() {
+        None
+    } else {
+        let info = vec![
+            format!("for {}", device_summary(device)),
+            format!("Location  {}", single_line(&paths::display(root))),
+        ];
+        live::start(
+            "sea-oracle download",
+            info,
+            STOP_HINT,
+            crate::terminal::interrupt_foreground,
+        )
+    };
+    if transport.torrent && jobs.iter().any(Job::asks_index) {
+        live::phase("Finding torrent sources");
         let text = "Asking the torrent index ...";
         outln!("{}", paint(Style::DIM, text));
         let answered = find_mirrors(&mut jobs);
@@ -1146,17 +1342,13 @@ fn fetch(
             return Err(text.into());
         }
     }
-    // On a terminal, a screen shows the progress until the last file.
-    let screen = if args.plain {
-        None
-    } else {
-        let info = vec![
-            format!("for {}", device_summary(device)),
-            format!("Location  {}", paths::display(root)),
-        ];
-        live::start("sea-oracle download", info, STOP_HINT)
-    };
-    let result = execute(&jobs, token.as_ref(), root, &mut installed, !args.no_seed);
+    let result = execute(
+        &jobs,
+        token.as_ref(),
+        root,
+        &mut installed,
+        transport.upload,
+    );
     drop(screen);
     if result.is_ok() {
         if others.is_empty() {
@@ -1164,9 +1356,36 @@ fn fetch(
         } else {
             download::save_pending(root, &others)?;
         }
+        outln!(
+            "{}",
+            paint(
+                Style::GREEN,
+                format!(
+                    "Download complete · {} at {}",
+                    plural(jobs.len(), "build"),
+                    single_line(&paths::display(root)),
+                )
+            )
+        );
         launch::show(&jobs, root);
     }
     result
+}
+
+/// Keep the exact path, so the next run can find a stopped download even
+/// when it began without a saved list or has a non-text destination.
+fn remember_location(home: &Path, root: &Path) -> Result<()> {
+    std::fs::create_dir_all(home)
+        .and_then(|()| {
+            oracle_core::write_atomic(&paths::last_location(home), root.as_os_str().as_bytes())
+        })
+        .map_err(|error| {
+            format!(
+                "could not remember the download location in {}: {error}",
+                single_line(&paths::display(home)),
+            )
+            .into()
+        })
 }
 
 /// Returns the builds of the stopped download noted in the location `root`
@@ -1297,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_in_the_screen_names_a_location_that_the_plan_refuses() {
+    fn the_review_plan_refuses_an_unreadable_record_and_a_file_destination() {
         let catalogue = fixtures::catalogue(
             "pub/model,f,moe,,high,1,stock,,\n",
             "pub/model,a.gguf,gguf,1,0,rev\n",
@@ -1308,22 +1527,123 @@ mod tests {
         let candidates = select::candidates(&catalogue, &saved);
         let place = fixtures::temp("plan-problems");
         std::fs::create_dir_all(&place).unwrap();
-        let fine = plan_problems(&candidates, &[true], &place, true);
+        let fine = Plan::load(&candidates, &[true], &place, true).unwrap();
         std::fs::write(place.join("installed.csv"), b"garbage\n").unwrap();
-        let record = plan_problems(&candidates, &[true], &place, true);
+        let record = Plan::load(&candidates, &[true], &place, true)
+            .err()
+            .unwrap();
         let file = place.join("installed.csv");
-        let not_a_folder = plan_problems(&candidates, &[true], &file, true);
+        let blocked = Plan::load(&candidates, &[true], &file, true);
+        let yes = Args {
+            yes: true,
+            ..Args::default()
+        };
+        let dry_run = Args {
+            dry_run: true,
+            ..Args::default()
+        };
+        assert!(!bypass_review(&yes, &blocked));
+        assert!(bypass_review(&dry_run, &blocked));
+        assert!(bypass_review(&yes, &Ok(fine)));
+        let not_a_folder = blocked.err().unwrap();
         std::fs::remove_dir_all(&place).unwrap();
 
-        assert_eq!(fine, Vec::<String>::new());
+        assert!(record.to_string().contains("installed.csv"), "{record}");
         assert!(
-            record[0].starts_with("The file installed.csv"),
-            "{record:?}"
+            not_a_folder
+                .to_string()
+                .contains("is a file and not a folder"),
+            "{not_a_folder}"
         );
+    }
+
+    #[test]
+    fn first_external_destination_is_remembered_exactly_and_found_without_prompts() {
+        let temp = fixtures::temp("first-external");
+        let home = temp.join("fresh-home");
+        let root = temp.join("external\t ");
+        let pending = [("pub/model", "a.gguf")];
+        download::save_pending(&root, &pending).unwrap();
+        remember_location(&home, &root).unwrap();
+        let default = paths::models(&home);
+
+        let refused = stopped_download(&Args::default(), &home, &default, false).unwrap_err();
+        assert!(refused.to_string().contains("--yes"));
+
+        let dry_run = Args {
+            dry_run: true,
+            ..Args::default()
+        };
+        let found = stopped_download(&dry_run, &home, &default, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.0, root);
+        assert_eq!(found.1, [("pub/model".to_owned(), "a.gguf".to_owned())]);
+
+        let native = temp.join(OsStr::from_bytes(b"external-\xff"));
+        remember_location(&home, &native).unwrap();
+        assert_eq!(
+            std::fs::read(paths::last_location(&home)).unwrap(),
+            native.as_os_str().as_bytes()
+        );
+
+        let blocked = temp.join("blocked-home");
+        std::fs::write(&blocked, b"not a directory").unwrap();
         assert!(
-            not_a_folder[0].contains("is a file and not a folder"),
-            "{not_a_folder:?}"
+            remember_location(&blocked, &root)
+                .unwrap_err()
+                .to_string()
+                .contains("could not remember the download location")
         );
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn edited_destination_does_not_trim_native_path_components() {
+        let text = OsStr::new("/external/with\ttab /new folder ");
+        assert_eq!(edited_destination(text), Path::new(text));
+    }
+
+    #[test]
+    fn a_noninteractive_plan_requires_yes_only_for_a_write() {
+        let catalogue = fixtures::catalogue(
+            "pub/model,f,moe,,high,1,stock,,\npub/gated,f,moe,,high,1,stock,gated,\n",
+            "pub/model,a.gguf,gguf,1,0,rev\npub/gated,b.gguf,gguf,1,0,rev\n",
+            "",
+            "",
+        )
+        .with_files(&format!(
+            "{}pub/model,a.gguf,a.gguf,5,\npub/gated,b.gguf,b.gguf,7,\n",
+            fixtures::FILES
+        ))
+        .unwrap();
+        let saved = SavedList::from_assessments(Device::new(&pc(), Gib::new(2.0), true), &[]);
+        let candidates = select::candidates(&catalogue, &saved);
+        let root = fixtures::temp("write-consent");
+        let assess = |args: Args| {
+            let transport = Transport::from(&args);
+            let plan = Plan::load(&candidates, &[true, true], &root, transport.torrent).unwrap();
+            review(&args, plan, &root, saved.device(), transport, false)
+        };
+
+        let refused = assess(Args::default()).err().unwrap();
+        assert!(refused.to_string().contains("--yes"));
+        assert!(
+            assess(Args {
+                dry_run: true,
+                ..Args::default()
+            })
+            .unwrap()
+            .is_none()
+        );
+        let approved = assess(Args {
+            yes: true,
+            ..Args::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(approved.len(), 2);
+        assert!(!root.exists());
     }
 
     #[test]
@@ -1371,7 +1691,11 @@ mod tests {
         std::fs::create_dir_all(&place).unwrap();
         download::save_pending(&place, &[("gone/model", "x.gguf")]).unwrap();
         let args: Args = parse(&format!("--dir {} --yes", place.display())).unwrap();
-        let offered = || stopped_download(&args, &home, &place).unwrap().is_some();
+        let offered = || {
+            stopped_download(&args, &home, &place, false)
+                .unwrap()
+                .is_some()
+        };
 
         // A download that holds the lock runs now, and is not offered.
         let running = installed::lock(&place).unwrap();

@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use crate::csv;
 use engine::Support;
 
+pub(crate) use build::gguf_shard;
 pub use build::{Build, File, Format};
 pub use engine::{Engine, Method};
 pub use error::CatalogueError;

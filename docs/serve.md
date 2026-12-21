@@ -3,6 +3,47 @@
 For a server that survives closing your terminal, use
 [`serve job`](serve-jobs.md) instead.
 
+## Serving jobs dashboard
+
+Run `sea-oracle serve job` (or `sea-oracle serve job ui`) in an interactive
+terminal to view recorded jobs and manage them through launchd or
+`systemd --user`. Without an interactive terminal or with `--no-tui`,
+it prints the job list instead. Use `↑`/`↓` to select a job, `i` for full
+details, and `a` for actions. Stop, restart and remove require explicit
+confirmation. If a job is edited or replaced while you're reviewing its
+actions, reopen Actions to review the new definition. Login startup is a
+separate setting from starting or stopping the current run. To add or edit
+a job, use `serve job create` or `serve job update` for the validated review
+and approval flow; saving does not start the server. New jobs bind to loopback
+by default.
+
+`Tab` moves focus between jobs and recent output. Focused log lines wrap so
+you can scroll through long lines. In logs, use `p` to pause or resume,
+arrow keys or Page Up/Down to scroll, and End to return to live output.
+The dashboard keeps a bounded log tail, not an archive. Press `q`, Esc, or
+Ctrl-C to close the view; this does not stop or unregister any job. If the
+terminal is smaller than 26 columns or 9 rows, only those exit keys work.
+
+The **OS phase** is the supervisor's report, not HTTP readiness. The
+dashboard checks `/health` only for running loopback backends, without
+credentials or redirects. It labels configured Wi-Fi and tailnet exposure
+but does not probe a Wi-Fi or Tailscale address. For explicit Wi-Fi HTTPS
+readiness checks, use `serve job status NAME --health` with `--ca-cert`
+when needed. `serve job list --json` remains a noninteractive OS-state
+snapshot with no health requests.
+
+To try the empty dashboard without touching your job definitions, run this
+in a terminal with `sea-oracle` on `PATH`:
+
+```sh
+scratch=$(mktemp -d)
+SEA_ORACLE_HOME="$scratch" sea-oracle serve job ui
+rmdir "$scratch"
+```
+
+Select `q` to return to the shell. You should see the empty state and a
+hint to create a job, with no job actions available.
+
 Run one model already on disk. `serve` does not use the catalogue or saved
 hardware analysis, fetch weights, or look for other models. For split GGUF,
 pass the first shard and keep its siblings beside it. An MLX-LM directory

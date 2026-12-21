@@ -157,7 +157,7 @@ pub(crate) fn load_record(root: &Path) -> Result<Option<Installed>> {
     outln!(
         "{}{}",
         paint(Style::DIM, "Location  "),
-        paths::display(root)
+        oracle_tui::tui::single_line(&paths::display(root))
     );
     if installed.files().is_empty() {
         outln!("{NO_RECORD}");

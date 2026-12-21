@@ -32,23 +32,32 @@ Checking the files against their torrents, then seeding until Ctrl-C. Peers and 
 
 ## The seed screen
 
-On a terminal, the command shows a screen while it seeds: the logo, the
-number of torrents that are seeded, the peers that are connected, the bytes
-uploaded, and the lines above.
+On a terminal, the Seed dashboard shows the session's seeded torrents,
+peer connections and uploaded bytes. Select a torrent to see its checked
+files and their sizes, its connected peers and its upload totals. The
+panes sit side by side in a wide window and stack in a narrow one.
+A connected peer is **Receiving** only if its uploaded byte counter grew
+since the previous sample; otherwise it is **Idle**. Upload totals are
+per torrent and per connection, not per file. Numeric peer addresses are
+hidden by default and are never printed in plain output or replayed events.
 
 | Key | Effect |
 |---|---|
 | `q` or Ctrl-C | Stop seeding. |
 | `d` | Detach: close the screen and go on seeding. The state is then shown on one line, as with `--plain`, and Ctrl-C stops the command. |
+| `Tab` / `Shift-Tab` | Focus the next / previous pane. |
+| `↑` / `↓`, `Page Up` / `Page Down` | Select a torrent or scroll the focused list. |
+| `a` | Show or hide numeric peer addresses. |
+| `v` | Open or close the events view. Use the arrow or page keys to scroll. |
 
-Stopping a session that seeds ends the command with exit code 0: that is how
-it ends. Stopped while it still checks the files or waits for file lists, it
+Stopping a session that has begun seeding ends the command with exit code 0,
+even if it is still preparing other torrents. Stopping before seeding begins
 ends with exit code 130, as `download` does.
 
-There is no screen with `--plain`, when the output or the input is not a
-terminal, when `TERM` is `dumb`, and in a window of less than 50 columns or
-14 rows. To seed after the terminal is closed, start the command in `tmux`
-or with `nohup`.
+There is no screen with the global `--no-tui` flag or with `--plain`. The
+screen also needs terminal input and output, a terminal other than `dumb`,
+and at least 50 columns and 14 rows when it opens. To seed after the
+terminal is closed, start the command in `tmux` or with `nohup`.
 
 ## What is seeded
 
@@ -69,7 +78,7 @@ The command says at its end which torrents were not seeded, and why.
 |---|---|
 | `--dir PATH` | Location of the downloads. Default: `~/.sea-oracle/models`. |
 | `--disk [NAME]` | The folder `sea-oracle/models` on an attached disk, in place of `--dir`. See [An attached disk](download.md#an-attached-disk). |
-| `--minutes N` | Stop after N minutes. Default: run until Ctrl-C. |
+| `--minutes N` | Seed for up to N minutes after file lists and checks are complete. Zero checks without uploading. Default: seed each torrent as soon as it is ready, until Ctrl-C. |
 | `--plain` | Print lines, and show no screen while the files are seeded. |
 
 ## Notes

@@ -8,7 +8,7 @@ use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::frozen::Frozen;
+use super::{JobRevision, frozen::Frozen};
 use crate::serve::{Error, Request, Result, clean_path};
 
 const SCHEMA: u32 = 1;
@@ -82,6 +82,21 @@ pub(super) struct Record {
     pub(super) definition: Definition,
     bytes: Vec<u8>,
     identity: Identity,
+}
+
+impl Record {
+    pub(super) fn revision(&self) -> JobRevision {
+        let Identity(device, inode, ctime, ctime_nsec, mtime, mtime_nsec) = self.identity;
+        let mut digest = Sha256::new();
+        digest.update(device.to_ne_bytes());
+        digest.update(inode.to_ne_bytes());
+        digest.update(ctime.to_ne_bytes());
+        digest.update(ctime_nsec.to_ne_bytes());
+        digest.update(mtime.to_ne_bytes());
+        digest.update(mtime_nsec.to_ne_bytes());
+        digest.update(&self.bytes);
+        digest.finalize().into()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -525,6 +540,48 @@ mod tests {
         assert_eq!(fs::read(&log).unwrap(), b"previous run");
         registry.save(&name, None, &first).unwrap();
         assert_eq!(fs::read(log).unwrap(), b"previous run");
+    }
+
+    #[test]
+    fn dashboard_actions_refuse_stale_definitions_under_the_registry_lock() {
+        use super::super::{Jobs, Operation};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let jobs = Jobs::open(&sandbox.path().join("oracle")).unwrap();
+        let registry = &jobs.registry;
+        let name = Name::parse("lab").unwrap();
+        let original = definition(registry.home());
+        let lock = registry.lock().unwrap();
+        registry.save(&name, None, &original).unwrap();
+        let reviewed = registry.read(&name).unwrap().unwrap();
+        let mut edited = original.clone();
+        edited.request.alias = "updated".into();
+        registry.save(&name, Some(&reviewed), &edited).unwrap();
+
+        let operate = |revision| {
+            jobs.operate_reviewed(name.as_str(), revision, Operation::Remove)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(operate(reviewed.revision()).contains("operation is in progress"));
+        drop(lock);
+        assert!(operate(reviewed.revision()).contains("changed; reopen Actions"));
+
+        let lock = registry.lock().unwrap();
+        let updated = registry.read(&name).unwrap().unwrap();
+        let old_file = File::open(registry.dir(&name).join(DEFINITION)).unwrap();
+        registry.remove(&name, &updated).unwrap();
+        drop(lock);
+        assert!(operate(updated.revision()).contains("changed; reopen Actions"));
+
+        let lock = registry.lock().unwrap();
+        registry.save(&name, None, &edited).unwrap();
+        let replacement = registry.read(&name).unwrap().unwrap();
+        assert_eq!(replacement.bytes, updated.bytes);
+        drop(old_file);
+        drop(lock);
+        assert!(operate(updated.revision()).contains("changed; reopen Actions"));
+        assert!(registry.read(&name).unwrap().is_some());
     }
 
     #[test]

@@ -125,6 +125,21 @@ impl Build {
         &self.file
     }
 
+    /// Returns whether `path` is the first shard of this named GGUF build.
+    ///
+    /// A build key without a folder also matches a shard in a subfolder.
+    pub fn is_first_gguf_shard(&self, path: &str) -> bool {
+        let Some(stem) = self.file.strip_suffix(".gguf") else {
+            return false;
+        };
+        self.format == Format::Gguf
+            && gguf_shard(path).is_some_and(|(base, part)| {
+                part == "00001"
+                    && (base == stem
+                        || (!stem.contains('/') && base.rsplit('/').next() == Some(stem)))
+            })
+    }
+
     /// Returns the size of all files of the build.
     pub fn size(&self) -> Gib {
         self.size
@@ -138,5 +153,34 @@ impl Build {
     /// Returns the size that must be in memory when the table stays on disk.
     pub fn resident(&self) -> Gib {
         self.size.saturating_sub(self.table)
+    }
+}
+
+/// Splits a sharded GGUF path into its repo-relative stem and shard number.
+/// For example, `dir/q4-00001-of-00003.gguf` gives `("dir/q4", "00001")`.
+pub(crate) fn gguf_shard(path: &str) -> Option<(&str, &str)> {
+    const SUFFIX: usize = "-00001-of-00003".len();
+    let stem = path.strip_suffix(".gguf")?;
+    let start = stem.len().checked_sub(SUFFIX)?;
+    let (base, suffix) = stem.split_at_checked(start)?;
+    let bytes = suffix.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    if bytes[0] != b'-' || !digits(1..6) || &bytes[6..10] != b"-of-" || !digits(10..15) {
+        return None;
+    }
+    Some((base, &suffix[1..6]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_gguf_accepts_only_its_first_shard_even_in_a_subfolder() {
+        let build = Build::new("q4.gguf", Format::Gguf, Gib::ZERO, Gib::ZERO);
+        assert!(build.is_first_gguf_shard("variant/q4-00001-of-00002.gguf"));
+        assert!(!build.is_first_gguf_shard("variant/q4-00002-of-00002.gguf"));
+        assert!(!build.is_first_gguf_shard("variant/q8-00001-of-00002.gguf"));
+        assert!(!build.is_first_gguf_shard("variant/q4-00001-of-0000x.gguf"));
     }
 }

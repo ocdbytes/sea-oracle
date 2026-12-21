@@ -1,192 +1,136 @@
-```text
-          .--.
-         (    )
-          `--'
-   O=======[]=======O
-           ||
-~~~~~~~~~~~||~~~~~~~~~~~
-           ||
-   _       ||       _
-  / \      ||      / \
- /   \     ||     /   \
-/_   _\    ||    /_   _\
-  \  \     ||     /  /
-   \  `.   ||   .'  /
-    `.  `-.||.-'  .'
-      `-.  \/  .-'
-         `-..-'
-```
+<h1 align="center">
+  <img src="docs/assets/sea-oracle-banner.svg" width="420" alt="sea-oracle">
+</h1>
 
-# sea-oracle
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#usage">Quick start</a> ·
+  <a href="#terminal-screens">Terminal screens</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#torrents">Peer-to-peer</a> ·
+  <a href="#documentation">Docs</a>
+</p>
 
-**Find the open-weight models your machine can run, and download them.**
+`sea-oracle` is a terminal tool for finding, downloading, verifying, and serving
+open-weight models. It compares a curated catalogue with your machine's memory
+to show which builds fit, which use RAM or SSD offload, and how much disk space
+they take.
 
-[![Test](https://github.com/ocdbytes/sea-oracle/actions/workflows/test.yml/badge.svg)](https://github.com/ocdbytes/sea-oracle/actions/workflows/test.yml)
-[![Release](https://img.shields.io/github/v/release/ocdbytes/sea-oracle)](https://github.com/ocdbytes/sea-oracle/releases/latest)
-[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+## Why sea-oracle
 
-[Install](#install) ·
-[Usage](#usage) ·
-[Commands](#commands) ·
-[Torrents](#torrents) ·
-[Documentation](#documentation) ·
-[Safety](#safety)
+We support free speech and open inquiry. People should be able to choose the
+models they run, keep local copies, and share them where the licence allows.
+No single platform should decide which models everyone can access.
 
-`sea-oracle` is a command-line tool for open-weight language models that are
-used for coding and security research. It works from a catalogue of 93 model
-repos with 575 downloadable builds, which is compiled into the program.
-
-## Features
-
-- **Fit.** Lists the builds that your machine can run, and how each one
-  runs: natively, or with part of the model in system RAM or on the SSD.
-- **Download.** Fetches the builds you choose into a folder or onto an
-  attached disk, by BitTorrent when a torrent mirror holds them and from
-  Hugging Face otherwise. A download that was stopped continues.
-- **Verify.** Checks every file against the size and SHA-256 of its record,
-  when it is fetched and again whenever you ask.
-- **Update.** Fetches the files of a downloaded build again when the
-  publisher changed them, after you confirm.
-- **Seed.** Uploads downloaded builds to other peers by BitTorrent, when you
-  start it for that.
+Local files and optional peer-to-peer distribution put more of that choice
+in your hands. `sea-oracle` still uses a curated catalogue and upstream
+services where needed; it is not an anonymous network or a replacement for
+model licences.
 
 ## Install
 
-On macOS or Linux:
+Prebuilt binaries are available for **macOS** (Apple Silicon and Intel) and
+**Linux** (x86-64 and ARM64). Windows is not supported.
 
 ```sh
 curl -fsSL --connect-timeout 10 https://github.com/ocdbytes/sea-oracle/releases/latest/download/install.sh | sh
 ```
 
-The command downloads the program of the latest release for your platform
-into `~/.local/bin`. It needs no Rust toolchain and no clone of this
-repository.
-
-| Platform | Released binary |
-| --- | --- |
-| macOS on Apple Silicon | yes |
-| macOS on Intel | yes |
-| Linux on x86-64 | yes, static |
-| Linux on ARM 64-bit | yes, static |
-| Windows | not supported |
-
-To build from source, clone the repository and run `./install.sh --source`.
-That needs Rust 1.95 or newer and a C compiler. `download` and `update` need
-`curl` 7.75 or newer. [Install](docs/install.md) has the details.
+The [installer](install.sh) verifies the release archive against its published
+SHA-256 and installs `sea-oracle` in `~/.local/bin`. It does not need Rust.
+Download an archive directly from [Releases](https://github.com/ocdbytes/sea-oracle/releases/latest),
+or run `./install.sh --source` from a clone to build this branch. Source builds
+need Rust 1.95 or newer and a C compiler. See the [install guide](docs/install.md)
+for requirements and removal.
 
 ## Usage
 
 ```sh
-sea-oracle analyse    # list the builds that this machine runs
-sea-oracle download   # pick builds on a screen and fetch them
+sea-oracle download                                # pick builds in the TUI
+sea-oracle analyse                                 # optional: inspect the hardware fit estimates
+sea-oracle --no-tui download --supported --dry-run  # print a plan without downloading
 ```
 
-`analyse` detects the memory of the machine and groups the builds by how
-they run:
+`download` detects your hardware if you haven't run `analyse`. In the picker,
+press **Space** to select a build and **Enter** to review the plan. Downloads
+resume after interruption. To use an external drive, pass `--disk NAME` or
+`--dir PATH`.
 
-```text
-Machine   Apple M4 Pro
-Memory    24.0 GiB shared by CPU and GPU, 16.0 GiB usable by a model
-Reserved  8.0 GiB for the system, 2.0 GiB for the context
-Disk      106.7 GiB free
-
-Runs natively  18 models
-The whole build fits in memory.
-
-  * JonathanColetti/Qwen3.8-27B-Uncensored-GGUF  [llama.cpp]
-        14.0 GiB file     14.0 GiB in memory  Qwen3.8-27B-Uncensored-noMTP-IQ4_XS.gguf
-
-Saved the 24 builds that run here to ~/.sea-oracle/supported.csv.
-```
-
-`download` then offers these builds on a selection screen. It can also run
-without a screen:
+Once you have a local model, serve it with a compatible engine. `--install`
+explicitly opts in to installing the pinned engine in your `sea-oracle` home.
 
 ```sh
-sea-oracle download --essential             # the essential models that run
-sea-oracle download --supported --dry-run   # show the plan and stop
-sea-oracle download --all --disk T7         # every model, onto an attached disk
+sea-oracle serve '/path/to/model.gguf' --install
 ```
+
+Foreground serving uses loopback by default and stops with Ctrl-C. For named
+servers that survive closing the terminal, see [Serve jobs](docs/serve-jobs.md).
+
+## Terminal screens
+
+**Browse** shows build variants and hardware fit before you select a download.
+
+![Browse screen with a Gemma GGUF build selected and its memory fit shown.](docs/assets/sea-oracle-browse.png)
+
+**Review** shows what will be fetched, where it will go, and whether torrents and peer uploads are enabled.
+
+![Review screen showing the selected build, download size, destination, source, and sharing settings.](docs/assets/sea-oracle-review.png)
+
+| Screen | What you control |
+| --- | --- |
+| **Browse → Review → Transfer** | Compare builds, change the destination or source, and follow progress and events. The result stays in your shell. |
+| **Serve jobs** · `sea-oracle serve job` | See multiple model servers, their endpoints, readiness, and per-job logs. Closing the dashboard leaves the jobs running. |
+| **Seed** · `sea-oracle seed` | See the files you're sharing, connected peers, and upload totals. Peer addresses stay hidden unless you reveal them. |
+
+Screens open by default in an interactive terminal. Add `--no-tui` for
+line-oriented prompts and output; explicit machine-readable commands such
+as `sea-oracle serve job list --json` stay noninteractive.
 
 ## Commands
 
-| Command | What it does |
+| Command | Purpose |
 | --- | --- |
-| [`analyse`](docs/analyse.md) | Lists the builds that this machine runs, and saves them for `download` |
-| [`download`](docs/download.md) | Fetches the builds you choose and checks each file |
-| [`verify`](docs/verify.md) | Checks the downloaded files again |
-| [`update`](docs/update.md) | Fetches the files that changed on Hugging Face |
-| [`seed`](docs/seed.md) | Uploads the downloaded builds to other peers |
-
-Every command has `--help`.
+| [`analyse`](docs/analyse.md) | Estimate hardware fit and save a build list. |
+| [`download`](docs/download.md) | Browse, review, and fetch builds with resumable transfers. |
+| [`verify`](docs/verify.md) | Check installed files against their record and optionally repair them. |
+| [`update`](docs/update.md) | Review upstream file changes before downloading replacements. |
+| [`serve`](docs/serve.md) | Run a local GGUF or MLX-LM model with a supported engine. |
+| [`serve job`](docs/serve-jobs.md) | Manage named servers through your OS user service manager. |
+| [`seed`](docs/seed.md) | Share eligible installed files over BitTorrent. |
 
 ## Torrents
 
-The torrents come from [Pirate Face](https://pirateface.co), a torrent index
-for model repos. `sea-oracle` is an independent project and only asks the
-index for torrents.
+For eligible large files in non-gated MIT or Apache-2.0 model repos,
+`download` can use torrents listed by [Pirate Face](https://pirateface.co),
+an independent index. Hugging Face supplies files the torrent cannot deliver.
+`sea-oracle` checks torrent data against the expected SHA-256 before accepting it.
 
-- `download` asks the index about each selected repo that has an Apache-2.0
-  or MIT licence and is not gated, and uses a torrent that has a seeder.
-  Every other file comes from Hugging Face.
-- The index is asked only after you agreed to the download. `--dry-run`
-  does not ask it, and `--no-torrent` uses Hugging Face only.
-- A file from a torrent gets its name only when it has the SHA-256 of the
-  catalogue, as a file from Hugging Face does.
-- The index and the peers of a torrent see your address.
-- `seed` uploads your downloaded builds to the peers of the same torrents.
+- `--no-torrent` uses Hugging Face only. A dry run never asks the torrent index.
+- `--no-seed` turns off uploads to peers during a torrent download. `seed` starts a separate sharing session.
+- The index sees your IP address and the repos queried; peers and trackers see your IP when a torrent runs. Hiding addresses in the dashboard does not hide your address from the network.
 
-[Torrent mirrors](docs/download.md#torrent-mirrors) and
-[`seed`](docs/seed.md) have the details.
-
-## Documentation
-
-| Page | Content |
-| --- | --- |
-| [Install](docs/install.md) | The requirements, the install command and how to remove the program |
-| [`analyse`](docs/analyse.md) | Which builds this machine runs, and how |
-| [`download`](docs/download.md) | The selection screen, the options, attached disks, torrent mirrors, gated repos and the token |
-| [`verify`](docs/verify.md) | Check the downloaded files again |
-| [`update`](docs/update.md) | Fetch the files that changed on Hugging Face |
-| [`seed`](docs/seed.md) | Upload downloaded builds to other peers by BitTorrent |
-| [Files on your machine](docs/files.md) | What `sea-oracle` writes, and where |
-| [Development](docs/development.md) | The project layout, the checks and the workflows |
-
-[`models.md`](models.md) holds the model list and every rule that the tool
-applies, with sources.
+See [torrent mirrors](docs/download.md#torrent-mirrors) and [seeding](docs/seed.md)
+for the eligibility and privacy details.
 
 ## Safety
 
-A model file is untrusted input. Most builds in the catalogue come from
-publishers that are not a known lab, and the catalogue marks them
-`non-verified`. Read [section 10 of `models.md`](models.md#10-can-a-model-file-compromise-a-system)
-before you load a downloaded file. In short:
+Treat model files as untrusted. A matching hash verifies the file's identity,
+not its safety or the publisher's trustworthiness. Memory-fit estimates do
+not predict speed. Downloading never starts inference; `serve` is a separate
+command. Keep the engine up to date, don't run scripts from model repos
+without reviewing them, and don't expose your model server publicly.
 
-- Keep your inference engine up to date.
-- Do not run scripts from a model repo without reading them.
-- Run a model from a non-verified publisher without credentials and without
-  network access, above all when it controls tools.
+See [model file risks](models.md#10-can-a-model-file-compromise-a-system) and
+the [serving guide](docs/serve.md) before loading new weights or allowing
+access from another machine.
 
-`sea-oracle` only downloads and checks files. It does not load or run them. A
-matching SHA-256 shows that a file is the one in the repo. It does not show
-that the file is safe.
+## Documentation
 
-## Status
-
-This is an early version.
-
-- The memory figures are estimates from file sizes. The tool does not run a
-  model and does not predict speed.
-- It was run on macOS with Apple Silicon, and on Linux with a GPU and
-  without one.
-
-## Contributing
-
-[`CONTRIBUTING.md`](CONTRIBUTING.md) explains how to add a model or an
-engine, and [`AGENTS.md`](AGENTS.md) gives the same instructions to coding
-agents. [Development](docs/development.md) lists the checks to run before a
-pull request.
+- [User guide](docs/README.md) — commands, configuration, and troubleshooting
+- [Files on your machine](docs/files.md) — what the tool writes and where
+- [Catalogue and methodology](models.md) — model entries, fit rules, and sources
+- [Development](docs/development.md) and [Contributing](CONTRIBUTING.md) — build, check, and extend the project
 
 ## Licence
 
-MIT. See [`LICENSE`](LICENSE).
+[MIT](LICENSE) for `sea-oracle`. Model weights remain subject to their own licences.

@@ -5,56 +5,48 @@ from Hugging Face otherwise. Run `sea-oracle download` to start: it detects
 this machine if you haven't run [`analyse`](analyse.md). Use `analyse` for a
 full report or to save custom memory settings.
 
-## The selection screen
+## Browse and Review
 
-Without `--essential`, `--supported` or `--all`, a screen opens. It lists
-every build in three groups: the essential models that run, the other models
-that run, and the models that do not run. The selection starts empty. The lines
-under the list describe the build under the cursor.
+On a terminal, `sea-oracle download` opens Browse unless you pass a preset
+or resume a stopped download. It groups builds by whether they run on your
+machine and whether they are essential. The build variant stays visible in
+a narrow window. Details sit beside the list in a wide window; press `i` to
+show or hide them, or to open them separately in a short window.
 
-```text
- sea-oracle download  for Apple M4 Pro, 24.0 GiB shared by CPU and GPU
- Location  ~/.sea-oracle/models  106.7 GiB free
- Selected  4 builds, 63.8 GiB
- Use case  [all]  security   coding   f fits in memory: off
- Search    no filter
-       MODEL                                            SIZE  HOW IT RUNS
- Essential models that run  4 of 4 selected
- > [x] JonathanColetti/Qwen3.8-27B-Uncensored-G…    14.0 GiB  runs natively
-   [x] AtomicChat/Inkling-2-Mini-Uncensored-GGUF    14.0 GiB  runs natively
-   [x] peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3…    13.1 GiB  runs natively
-   [x] AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF     22.6 GiB  table on disk
- Other models that run  0 of 20 selected
-   [ ] HauhauCS/Qwen3.6-35B-A3B-Uncensored-Hauh…    14.0 GiB  runs natively
- ── JonathanColetti/Qwen3.8-27B-Uncensored-GGUF ────────────── build 1 of 93 ──
- File   Qwen3.8-27B-Uncensored-noMTP-IQ4_XS.gguf · gguf · 1 file · 14.0 GiB
- Runs   natively · 14.0 GiB in memory · with llama.cpp
- Model  essential · uncensored · 2109 likes (fetched just now)
- Trust  credibility high · publisher not verified
- ──────────────────────────────────────────────────────────────────────────────
- Up/Down move  Space toggle build  Enter review  / search  q quit
- Shown: e essential  s supported  a all  │ n clear all  u case  l folder
-```
+| Key | Effect |
+|---|---|
+| Space | Select or deselect the highlighted build. |
+| `/`, `u`, `f` | Search repo and file names, cycle use case, or show only full memory fits. Filters never deselect builds. |
+| `e`, `s`, `a` | Apply the essential, supported, or all preset to the shown builds only. |
+| `n`, `z` | Clear all selections, or undo the last selection change. |
+| `l`, `?` | Edit the destination, or show more shortcuts. |
+| Enter | Review the selection, including builds hidden by filters. |
 
-A window of 100 columns or more also shows the file name of each build.
+Review shows the estimated bytes left to fetch, total build size, free space,
+and transfer source. The highlighted pick shows its full repo and build name
+above the compact list, with the access link if it is gated. Enter starts
+the transfer only if the destination can take the download.
+Use Space to remove a build, `l` to change the folder, `t` to change the
+source, `s` to change torrent uploads, or `h` to allow a Hugging Face token.
+`--no-torrent` and `--no-seed` keep the corresponding options off. Esc
+returns to Browse with the selection and cursor intact. `--yes` prints and
+starts an unblocked plan without asking again; if Browse finds a blocker, you
+can still change the folder or selection. `--dry-run` prints the plan and
+reports any location blocker without starting the transfer.
 
-- Press `/` to search repo and file names, ignoring case. Enter keeps the
-  search; Esc cancels your edits. Submit an empty search to clear it.
-- Press `f` to show only builds that fit fully in memory (`runs natively`).
-  Filters keep your selections; `Selected` counts those that are hidden.
-- Press Space to toggle one build. The `e`, `s` and `a` presets apply to shown
-  builds only; `n` clears the whole selection.
-- Press Enter to review the selected builds, estimated remaining bytes,
-  destination, gated repos and how the transfer uses BitTorrent. The
-  transfer starts only after you confirm (or pass `--yes`). Declining goes
-  back to the picker with the selection intact. If the disk cannot hold
-  the selection, the picker shows why; deselect builds or press `l` to
-  change the destination.
+Use `sea-oracle --no-tui download` for line-oriented input and output.
+Enter a preset, `list` or `list <search>`, or select build numbers such as
+`1,3-5`. If either stdin or stdout is not a terminal, use `--essential`,
+`--supported`, or `--all` unless there is a stopped download to resume, and
+pass `--yes` to write files. A `--dry-run` can show a preset or a stopped
+download without `--yes`.
 
-The picker starts with cached or built-in popularity counts. If the cache is
-missing or at least an hour old, the picker refreshes it in the background
-from Hugging Face without a token. `--dry-run` reads only existing numbers.
-Popularity never decides which files are downloaded or which SHA-256 is accepted.
+Browse starts with cached or built-in popularity counts. If the cache is
+missing or at least an hour old, it refreshes them in the background from
+Hugging Face without a token after the Browse list is shown. Starting a
+transfer does not wait for the refresh. `--dry-run` reads only existing
+numbers. Popularity never decides which files are downloaded or which SHA-256
+is accepted.
 
 ## Options
 
@@ -84,12 +76,14 @@ Popularity never decides which files are downloaded or which SHA-256 is accepted
 - **Stop and continue.** You can stop a download at any time. Run
   `sea-oracle download` again: it names the builds of the stopped download
   and asks `Review this download? [Y/n]`. A running download is not offered.
-  Answer yes to see the plan, then confirm to continue without the picker.
+  Answer yes to see Review with those builds selected, then confirm to
+  continue. `--no-tui` shows the same plan as text.
   Complete files are skipped and partial files continue, even if you ran
   `analyse` again. Answer no to the review offer to dismiss the stopped
   download; declining the final confirmation keeps it for next time.
-  Pass `--dir` or `--disk` when the download did not go to the
-  default location or to the location of your last download. A build that
+  The last destination is remembered even if you haven't run `analyse`.
+  Pass `--dir` or `--disk` when the download did not go to the default
+  location or to the location of your last download. A build that
   this version's catalogue no longer has is left out, and the command says
   so.
 - **Space.** The command stops before it fetches when the location has too
@@ -102,9 +96,11 @@ Popularity never decides which files are downloaded or which SHA-256 is accepted
   stopped; the next run continues it.
 - **Record.** The command writes `installed.csv` into the location.
   [`verify`](verify.md), `update` and `seed` read it.
-- **Afterward.** A successful download shows each model's local file or
-  folder. When a named GGUF build fits in memory with llama.cpp, it also
-  prints a `llama-cli` example with a 2,048-token context. Install
+- **Afterward.** A successful download shows each model's local file, first
+  GGUF shard, or folder. When a named GGUF build fits in memory with llama.cpp
+  at its assessed size, it also prints a `llama-cli` example with a
+  2,048-token context. If an update changed the size, the old memory fit no
+  longer decides whether to suggest an example. Install
   [llama.cpp](https://github.com/ggml-org/llama.cpp) separately. Other builds
   list compatible engines when known. `sea-oracle` never runs the model.
 - **`curl`** does the transfers and must be version 7.75 or newer. It does
@@ -122,48 +118,23 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
   224.9 MiB of 69.9 GiB  0%  28.7 MiB/s  about 41 min left
 ```
 
-## The download screen
+## The transfer screen
 
-On a terminal, the command shows a screen while it fetches the files: the
-logo, the build that is being fetched, the progress of the whole download,
-and the lines that the command prints.
-
-```text
-           .--.
-          (    )            sea-oracle download
-           `--'             for Apple M4 Pro, 24.0 GiB shared by CPU and GPU
-    O=======[]=======O      Location  ~/.sea-oracle/models
-            ||
- ~~~~~~~~~~~||~~~~~~~~~~~   Build 1 of 4
-            ||              nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
-    _       ||       _      whole repo
-   / \      ||      / \
-  /   \     ||     /   \    ████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  20%
- /_   _\    ||    /_   _\   259.9 MiB of 1.2 GiB  20%  31.0 MiB/s  about 1 min left
-   \  \     ||     /  /
-    \  `.   ||   .'  /
-     `.  `-.||.-'  .'
-       `-.  \/  .-'
-          `-..-'
- ──────────────────────────────────────────────────────────────────────────────
- nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
-   [1-4/5] 4 small files  25 KiB
-   4 downloaded and checked
-   [5/5] model.safetensors  1.2 GiB
- ──────────────────────────────────────────────────────────────────────────────
- q stop   d detach   Run the same command again to continue a download that was stopped.
-```
+Transfer shows the current phase, build, overall byte progress, and the
+latest events. Waiting for torrent peers, downloading, and checking a
+file are separate phases; the byte bar finishing does not mean the files
+have passed their checks yet.
 
 | Key | Effect |
 |---|---|
-| `q` or Ctrl-C | Stop the download. The files that are complete stay, a partial file is continued by the next run. |
-| `d` | Detach: close the screen and let the download go on. Its lines are printed to the terminal from then on, as with `--plain`, and Ctrl-C stops it. |
+| `q` or Ctrl-C | Stop. Completed files stay and a partial file can continue on the next run. |
+| `d` | Switch to plain output without stopping the download. |
+| `v` | Open or close the scrollable event log. |
 
-- When the screen closes, its lines are printed to the terminal.
-- There is no screen with `--plain`, when the output or the input is not a
-  terminal, when `TERM` is `dumb`, and in a window of less than 50 columns
-  or 14 rows.
-- `--color never` and `NO_COLOR` turn the colours off.
+The screen closes automatically and prints the events and final result to
+the shell. It is skipped with `--no-tui` or `--plain`, when stdin or stdout
+is not a terminal, when `TERM` is `dumb`, or when the window is smaller than
+50 columns by 14 rows. `--color never` and `NO_COLOR` turn colours off.
 
 ## An attached disk
 
@@ -234,8 +205,8 @@ the publisher, and some publishers approve each request by hand. Source:
 [Hugging Face, "Gated models"](https://huggingface.co/docs/hub/models-gated).
 
 Four repos of the catalogue are gated. For them you need the access on the
-repo page and `--with-hf-token`. The download plan prints the link to the repo
-page under each gated repo, and a refused file names it again:
+repo page and `--with-hf-token`. The text plan prints the link under each
+gated repo, and a refused file names it again:
 
 ```text
     orcarouter/Qwen4-35B-A3B-abliterated-GGUF  gated

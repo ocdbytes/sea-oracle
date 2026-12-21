@@ -75,6 +75,7 @@ impl Meter {
             Progress::Received(bytes) => self.received(bytes),
             Progress::Peers(peers) => self.note(plural(peers as usize, "peer")),
             Progress::Checking => {
+                live::phase("Verifying file");
                 self.clear();
                 outln!("  {}", paint(Style::DIM, "checking the SHA-256"));
             }

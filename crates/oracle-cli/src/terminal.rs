@@ -1,17 +1,15 @@
 //! The state of the terminal, and the prompts that read from it.
 //!
-//! A screen opens with [`enter_full_screen`], and a prompt that turns on
-//! raw mode notes it with [`terminal_is`]. Both put the terminal back with
-//! [`restore_terminal`].
-//! `main` calls [`restore_terminal`] for a panic and for SIGTERM and SIGHUP.
+//! Line-oriented prompts and secret input. The terminal lifecycle is shared
+//! with the full-screen views so a panic or signal restores either mode.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::process::Command;
+use std::time::Duration;
 
-use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::execute;
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use oracle_tui::terminal::enter_raw;
+pub(crate) use oracle_tui::terminal::restore_terminal;
 
 /// The error of a command that the user stopped with Ctrl-C at a screen or a
 /// prompt. `main` ends the program with exit code 130, as Ctrl-C ends it
@@ -27,49 +25,18 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-/// What a screen or a prompt changed on the terminal and has not put back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum Mode {
-    /// The terminal is as the shell left it.
-    Normal,
-    /// Raw mode is on: keys are not shown, and Ctrl-C is a key and no signal.
-    Raw,
-    /// Raw mode is on, the alternate screen is shown, and the cursor is hidden.
-    FullScreen,
-}
-
-/// The [`Mode`] of the terminal. `Relaxed` is enough: nothing else is read
-/// through the value.
-static MODE: AtomicU8 = AtomicU8::new(Mode::Normal as u8);
-
-/// Notes that the terminal is now in `mode`.
-fn terminal_is(mode: Mode) {
-    MODE.store(mode as u8, Ordering::Relaxed);
-}
-
-/// Turns on raw mode, shows the alternate screen and hides the cursor.
-///
-/// # Errors
-///
-/// Returns the error of the terminal. The terminal is then put back.
-pub(crate) fn enter_full_screen() -> io::Result<()> {
-    terminal::enable_raw_mode()?;
-    terminal_is(Mode::FullScreen);
-    execute!(io::stdout(), EnterAlternateScreen, Hide).inspect_err(|_| restore_terminal())
-}
-
-/// Puts the terminal back as the shell left it, when a screen or a prompt
-/// changed it.
-pub(crate) fn restore_terminal() {
-    let mode = MODE.swap(Mode::Normal as u8, Ordering::Relaxed);
-    // Nothing useful can be done when the terminal cannot be restored.
-    if mode == Mode::FullScreen as u8 {
-        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+/// Reproduce terminal Ctrl-C after the live view has restored the terminal.
+pub(crate) fn interrupt_foreground() {
+    // The shell's built-in `kill` signals the whole foreground group,
+    // including any curl process. Seed can finish cooperatively.
+    if Command::new("sh")
+        .args(["-c", "kill -INT 0"])
+        .status()
+        .is_ok()
+    {
+        std::thread::sleep(Duration::from_secs(10));
     }
-    if mode != Mode::Normal as u8 {
-        let _ = terminal::disable_raw_mode();
-    }
+    std::process::exit(130);
 }
 
 /// Reads a line of text without showing it, for a token.
@@ -88,8 +55,7 @@ pub(crate) fn read_secret(prompt: &str) -> Result<Option<String>, Box<dyn std::e
     }
     let mut stderr = io::stderr();
     write!(stderr, "{prompt}").and_then(|()| stderr.flush())?;
-    terminal::enable_raw_mode()?;
-    terminal_is(Mode::Raw);
+    let raw = enter_raw()?;
     let mut text = String::new();
     let entered = loop {
         match event::read() {
@@ -115,7 +81,7 @@ pub(crate) fn read_secret(prompt: &str) -> Result<Option<String>, Box<dyn std::e
             Err(error) => break Err(error),
         }
     };
-    restore_terminal();
+    drop(raw);
     writeln!(stderr)?;
     match entered? {
         Some(entered) => Ok(entered.then_some(text)),

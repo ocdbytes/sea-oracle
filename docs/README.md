@@ -29,6 +29,7 @@ GGUF or MLX-LM model.
 |---|---|
 | `--color WHEN` | Colour the output, also the help and the errors of the command line: `auto`, `always` or `never`. `auto` colours on a terminal, unless `NO_COLOR` is set or `TERM` is `dumb`. |
 | `--help` | Print the options of the command. |
+| `--no-tui` | Use line-oriented input and output instead of full-screen views. `serve job` lists jobs. On a terminal, `download` uses a text picker unless you pass a preset or resume a stopped download. |
 
 ## Exit codes
 

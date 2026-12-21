@@ -17,28 +17,28 @@ use clap::ColorChoice;
 /// A text style, held as the parameters of an ANSI "select graphic rendition"
 /// sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Style(&'static str);
+pub struct Style(&'static str);
 
 impl Style {
     /// Machine-readable output, independent of the color setting.
-    pub(crate) const PLAIN: Self = Self("");
+    pub const PLAIN: Self = Self("");
     /// Bold text, for names and headings.
-    pub(crate) const BOLD: Self = Self("1");
+    pub const BOLD: Self = Self("1");
     /// Dim text, for labels and secondary information.
-    pub(crate) const DIM: Self = Self("2");
+    pub const DIM: Self = Self("2");
     /// Bold green text.
-    pub(crate) const GREEN: Self = Self("1;32");
+    pub const GREEN: Self = Self("1;32");
     /// Bold cyan text.
-    pub(crate) const CYAN: Self = Self("1;36");
+    pub const CYAN: Self = Self("1;36");
     /// Bold yellow text.
-    pub(crate) const YELLOW: Self = Self("1;33");
+    pub const YELLOW: Self = Self("1;33");
     /// Bold magenta text.
-    pub(crate) const MAGENTA: Self = Self("1;35");
+    pub const MAGENTA: Self = Self("1;35");
     /// Bold red text.
-    pub(crate) const RED: Self = Self("1;31");
+    pub const RED: Self = Self("1;31");
     /// Bold text with foreground and background swapped, for the row under
     /// a cursor.
-    pub(crate) const SELECTED: Self = Self("1;7");
+    pub const SELECTED: Self = Self("1;7");
 }
 
 /// Whether standard output is styled. Text is plain until [`init`] sets it.
@@ -46,18 +46,18 @@ static STYLED: OnceLock<bool> = OnceLock::new();
 
 /// Sets whether standard output is styled, with the colour rules of `choice`.
 /// `main` calls it once, before a command prints.
-pub(crate) fn init(choice: ColorChoice) {
+pub fn init(choice: ColorChoice) {
     let _ = STYLED.set(enabled(choice, std::io::stdout().is_terminal()));
 }
 
 /// Returns `text` in `style`, or as it is when colours are off.
-pub(crate) fn paint(style: Style, text: impl Display) -> String {
+pub fn paint(style: Style, text: impl Display) -> String {
     wrap(STYLED.get().copied().unwrap_or(false), style, text)
 }
 
 /// Returns `text` in `style` for standard error, with the colour rules of
 /// `choice`.
-pub(crate) fn paint_stderr(choice: ColorChoice, style: Style, text: impl Display) -> String {
+pub fn paint_stderr(choice: ColorChoice, style: Style, text: impl Display) -> String {
     wrap(
         enabled(choice, std::io::stderr().is_terminal()),
         style,

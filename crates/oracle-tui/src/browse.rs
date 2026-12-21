@@ -19,15 +19,12 @@
 //! terminal; [`run`] connects them to it.
 
 use std::collections::HashSet;
-use std::io::{self, Write};
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::task::Poll;
 use std::time::Duration;
 
-use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::queue;
-use crossterm::style::Print;
-use crossterm::terminal::{self, Clear, ClearType};
 use oracle_core::Gib;
 use oracle_core::catalogue::Credibility;
 use oracle_core::fit::Fit;
@@ -36,16 +33,17 @@ use oracle_core::select::{self, Candidate, Preset, UseCase};
 
 use crate::format::{clip, fit_status, plural};
 use crate::style::{Style, paint};
-use crate::terminal::{enter_full_screen, restore_terminal};
+use crate::tui::{Screen, heading, single_line};
 
 /// The lines above the list: title, location, selection, use case and fit,
 /// search, and the column heading.
 const HEADER_LINES: usize = 6;
-/// The lines below the list: the title of the details, four lines of
-/// details, a rule and two lines of key help.
-const FOOTER_LINES: usize = 8;
+/// A rule and two lines of key help.
+const FOOTER_LINES: usize = 3;
+const DETAIL_LINES: usize = 5;
 /// The fewest columns of a window in which the screen is drawn.
-const MIN_WIDTH: usize = 72;
+const MIN_WIDTH: usize = 60;
+const SIDE_BY_SIDE: usize = 122;
 /// The fewest rows of a window in which the screen is drawn: the header,
 /// the footer and three rows of the list.
 const MIN_HEIGHT: usize = HEADER_LINES + FOOTER_LINES + 3;
@@ -53,8 +51,8 @@ const MIN_HEIGHT: usize = HEADER_LINES + FOOTER_LINES + 3;
 const MARK_WIDTH: usize = 7;
 /// The width of the build column.
 const BUILD_WIDTH: usize = 22;
-/// The narrowest window that has the build column.
-const BUILD_MIN_WINDOW: usize = 100;
+const FULL_LIST_WIDTH: usize = 100;
+const COMPACT_STATUS_WIDTH: usize = 11;
 /// The width of the size column, as in ` 123.4 GiB`.
 const SIZE_WIDTH: usize = 10;
 /// The width of the widest status text.
@@ -110,7 +108,7 @@ enum Row {
 
 /// A change to the screen, produced by a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Action {
+pub enum Action {
     Up,
     Down,
     PageUp,
@@ -123,6 +121,9 @@ pub(crate) enum Action {
     Select(Preset),
     /// Deselect every build, including hidden builds.
     Clear,
+    Undo,
+    Details,
+    Help,
     NextUseCase,
     ToggleFit,
     EditLocation,
@@ -141,7 +142,7 @@ pub(crate) enum Action {
 
 /// What the screen does after an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Flow {
+pub enum Flow {
     /// Stay on the screen.
     Continue,
     /// Leave the screen to review the selection.
@@ -162,10 +163,16 @@ enum Edit {
     },
 }
 
+#[derive(Clone, Debug)]
+enum Undo {
+    Toggle(usize),
+    Batch(Vec<bool>),
+}
+
 /// What the selection screen shows: the builds, the selection, the cursor
 /// and the download location.
 #[derive(Clone, Debug)]
-pub(crate) struct State<'a> {
+pub struct State<'a> {
     candidates: Vec<Candidate<'a>>,
     selected: Vec<bool>,
     usecase: UseCase,
@@ -178,11 +185,13 @@ pub(crate) struct State<'a> {
     /// The position of the first row of the list that is drawn.
     offset: usize,
     machine: String,
-    location: String,
+    location: OsString,
     edit: Option<Edit>,
     free: Option<Gib>,
-    /// Why the location cannot take the selection, after Enter found it.
-    problem: Option<String>,
+    notice: Option<&'static str>,
+    undo: Option<Undo>,
+    details: Option<bool>,
+    help: bool,
     popularity: Option<Popularity>,
 }
 
@@ -190,13 +199,13 @@ impl<'a> State<'a> {
     /// Creates the screen for `candidates` with no builds selected.
     ///
     /// `machine` describes the machine the list was made for. `location` is
-    /// the download location as the user sees it. `popularity` holds any
-    /// available likes and download counts from Hugging Face.
-    pub(crate) fn new(
+    /// the editable download location, before any display sanitization.
+    /// `popularity` holds available counts from Hugging Face.
+    pub fn new(
         candidates: Vec<Candidate<'a>>,
         usecase: UseCase,
         machine: &str,
-        location: &str,
+        location: &OsStr,
         popularity: Option<Popularity>,
     ) -> Self {
         let mut state = Self {
@@ -212,7 +221,10 @@ impl<'a> State<'a> {
             location: location.to_owned(),
             edit: None,
             free: None,
-            problem: None,
+            notice: None,
+            undo: None,
+            details: None,
+            help: false,
             popularity,
         };
         state.filter();
@@ -220,7 +232,7 @@ impl<'a> State<'a> {
     }
 
     /// Returns the download location as the user typed it.
-    pub(crate) fn location(&self) -> &str {
+    pub fn location(&self) -> &OsStr {
         &self.location
     }
 
@@ -229,10 +241,23 @@ impl<'a> State<'a> {
         self.free = free;
     }
 
-    /// Sets why the location cannot take the selection. The text is shown
-    /// until the next key.
-    pub(crate) fn set_problem(&mut self, problem: String) {
-        self.problem = Some(problem);
+    /// Restores the picks of an interrupted download before opening review.
+    pub fn restore_selection(&mut self, selected: Vec<bool>) {
+        self.selected = selected;
+    }
+
+    /// Selected candidates, including the ones hidden by browse filters.
+    pub fn picks(&self) -> impl Iterator<Item = (usize, &Candidate<'a>, bool)> {
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.selected[*index])
+            .map(|(index, candidate)| (index, candidate, self.visible.contains(&index)))
+    }
+
+    pub fn remove_pick(&mut self, index: usize) {
+        self.selected[index] = false;
+        self.undo = Some(Undo::Toggle(index));
     }
 
     /// Returns true while the user edits the location or the search.
@@ -241,12 +266,12 @@ impl<'a> State<'a> {
     }
 
     /// Returns, for each candidate, whether it is selected.
-    pub(crate) fn selected(&self) -> &[bool] {
+    pub fn selected(&self) -> &[bool] {
         &self.selected
     }
 
     /// Returns the candidates, in the order of [`Self::selected`].
-    pub(crate) fn candidates(&self) -> &[Candidate<'a>] {
+    pub fn candidates(&self) -> &[Candidate<'a>] {
         &self.candidates
     }
 
@@ -325,8 +350,8 @@ impl<'a> State<'a> {
     }
 
     /// Applies `action`. `page` is the number of builds the list shows.
-    pub(crate) fn apply(&mut self, action: Action, page: usize) -> Flow {
-        self.problem = None;
+    pub fn apply(&mut self, action: Action, page: usize) -> Flow {
+        self.notice = None;
         if let Some(Edit::Location(text)) = &mut self.edit {
             match action {
                 Action::Insert(c) => text.push(c),
@@ -334,9 +359,8 @@ impl<'a> State<'a> {
                     text.pop();
                 }
                 Action::Accept => {
-                    let text = text.trim().to_owned();
                     if !text.is_empty() {
-                        self.location = text;
+                        self.location = OsString::from(std::mem::take(text));
                     }
                     self.edit = None;
                 }
@@ -391,26 +415,44 @@ impl<'a> State<'a> {
             Action::Toggle => {
                 if let Some(&i) = self.visible.get(self.cursor) {
                     self.selected[i] = !self.selected[i];
+                    self.undo = Some(Undo::Toggle(i));
                 }
             }
-            Action::Select(preset) => self.select_shown(preset),
-            Action::Clear => self.selected.fill(false),
+            Action::Select(preset) => {
+                let previous = self.selected.clone();
+                self.select_shown(preset);
+                if previous != self.selected {
+                    self.undo = Some(Undo::Batch(previous));
+                    self.notice = Some("Preset applied to shown builds. z Undo");
+                }
+            }
+            Action::Clear => {
+                if self.selected.contains(&true) {
+                    self.undo = Some(Undo::Batch(self.selected.clone()));
+                    self.selected.fill(false);
+                    self.notice = Some("Selection cleared. z Undo");
+                }
+            }
+            Action::Undo => match self.undo.take() {
+                Some(Undo::Toggle(i)) => self.selected[i] = !self.selected[i],
+                Some(Undo::Batch(previous)) => self.selected = previous,
+                None => self.notice = Some("No selection change to undo."),
+            },
+            Action::Details => {}
+            Action::Help => self.help = !self.help,
             Action::NextUseCase => {
                 let position = UseCase::ALL.iter().position(|u| *u == self.usecase);
                 self.usecase = UseCase::ALL[(position.unwrap_or(0) + 1) % UseCase::ALL.len()];
-                // A build outside the new use case must not be downloaded.
-                for i in 0..self.candidates.len() {
-                    if !self.usecase.includes(self.candidates[i].model().category()) {
-                        self.selected[i] = false;
-                    }
-                }
                 self.reset_filter();
             }
             Action::ToggleFit => {
                 self.native_only = !self.native_only;
                 self.reset_filter();
             }
-            Action::EditLocation => self.edit = Some(Edit::Location(self.location.clone())),
+            Action::EditLocation => {
+                let text = self.location.to_str().unwrap_or_default().to_owned();
+                self.edit = Some(Edit::Location(text));
+            }
             Action::EditSearch => {
                 self.edit = Some(Edit::Search {
                     text: self.query.clone(),
@@ -422,6 +464,7 @@ impl<'a> State<'a> {
                 if self.selected.contains(&true) {
                     return Flow::Download;
                 }
+                self.notice = Some("Select a build with Space to review.");
             }
             Action::Cancel => return Flow::Quit,
             Action::Interrupt => return Flow::Interrupt,
@@ -462,41 +505,60 @@ impl<'a> State<'a> {
         self.offset = self.offset.min(rows.len().saturating_sub(page));
     }
 
-    /// Returns the number of rows the list shows in a window of `height`.
-    pub(crate) fn page(height: usize) -> usize {
-        height.saturating_sub(HEADER_LINES + FOOTER_LINES)
+    fn show_details(&self, width: usize, height: usize) -> bool {
+        (width >= SIDE_BY_SIDE || height >= MIN_HEIGHT + DETAIL_LINES)
+            && self
+                .details
+                .unwrap_or(width >= SIDE_BY_SIDE || height >= 22)
+    }
+
+    fn detail_view(&self, width: usize, height: usize) -> bool {
+        self.details == Some(true) && !self.show_details(width, height)
+    }
+
+    fn page(&self, width: usize, height: usize) -> usize {
+        let stacked = self.show_details(width, height) && width < SIDE_BY_SIDE;
+        height.saturating_sub(HEADER_LINES + FOOTER_LINES + if stacked { DETAIL_LINES } else { 0 })
     }
 
     /// Draws the screen as lines for a window of `width` by `height`.
     pub(crate) fn render(&self, width: usize, height: usize) -> Vec<String> {
         if !fits(width, height) {
-            let leave = if self.is_editing() {
-                "Press Esc, then q to leave."
-            } else {
-                "Press q to leave."
-            };
-            return vec![
-                "The window is too small for the list.".to_owned(),
-                format!("It needs {MIN_WIDTH} columns and {MIN_HEIGHT} rows. {leave}"),
-            ];
+            return [
+                " Window too small to browse.".to_owned(),
+                format!(" Need {MIN_WIDTH} columns × {MIN_HEIGHT} rows. Esc to go back."),
+            ]
+            .iter()
+            .take(height)
+            .map(|line| paint(Style::DIM, clip(line, width.saturating_sub(1))))
+            .collect();
+        }
+        if self.detail_view(width, height) {
+            let mut lines = vec![heading("Build details", "", width)];
+            if let Some(&index) = self.visible.get(self.cursor) {
+                let position = format!("build {} of {}", self.cursor + 1, self.visible.len());
+                lines.extend(self.details(index, &position, width));
+            }
+            lines.push(keys(&[("Esc / i", "back")]));
+            return lines;
         }
         let label = |text: &str| paint(Style::DIM, format!(" {text:<9} "));
         let rule = || paint(Style::DIM, format!(" {}", "─".repeat(width - 2)));
         let (count, size) = self.selection();
-        let mut lines = vec![format!(
-            " {}{}",
-            paint(Style::BOLD, "sea-oracle download"),
-            paint(
-                Style::DIM,
-                format!("  for {}", clip(&self.machine, width - 26))
-            )
+        let mut lines = vec![heading(
+            "Browse",
+            &format!("Free speech. Local control. · {}", self.machine),
+            width,
         )];
 
         lines.push(match &self.edit {
             Some(Edit::Location(text)) => format!(
                 "{}{}{}",
                 label("Location"),
-                paint(Style::YELLOW, format!("{}_", clip_left(text, width - 44))),
+                paint(
+                    Style::YELLOW,
+                    format!("{}_", clip_left(&single_line(text), width - 44)),
+                ),
                 paint(Style::DIM, "  Enter accepts, Esc cancels")
             ),
             _ => {
@@ -506,7 +568,7 @@ impl<'a> State<'a> {
                 format!(
                     "{}{}{}",
                     label("Location"),
-                    clip_left(&self.location, width - 32),
+                    clip_left(&single_line(&self.location.to_string_lossy()), width - 32),
                     paint(Style::DIM, free)
                 )
             }
@@ -522,13 +584,8 @@ impl<'a> State<'a> {
         // The label takes 11 columns, and two spaces follow the selection.
         let room = width.saturating_sub(selected.chars().count() + 13);
         let mut selection = format!("{}{}", label("Selected"), paint(Style::BOLD, selected));
-        if let Some(problem) = &self.problem {
-            selection.push_str(&paint(Style::RED, format!("  {}", clip(problem, room))));
-        } else if self.free.is_some_and(|free| size > free) {
-            selection.push_str(&paint(
-                Style::RED,
-                format!("  {}", clip("more than the free space", room)),
-            ));
+        if let Some(notice) = self.notice {
+            selection.push_str(&paint(Style::CYAN, format!("  {}", clip(notice, room))));
         }
         lines.push(selection);
 
@@ -547,7 +604,7 @@ impl<'a> State<'a> {
             "{}{} {}",
             label("Use case"),
             usecases.join(" "),
-            keys(&[("f", &format!("fits in memory: {fit}"))])
+            keys(&[("f", &format!("full RAM: {fit}"))])
         ));
         let search = match &self.edit {
             Some(Edit::Search { text, .. }) => {
@@ -558,87 +615,132 @@ impl<'a> State<'a> {
         };
         lines.push(format!("{}{search}", label("Search")));
 
-        // A row is: mark, model, build (in a wide window), size, status.
-        let build_width = if width >= BUILD_MIN_WINDOW {
-            BUILD_WIDTH
+        let show_details = self.show_details(width, height);
+        let side = show_details && width >= SIDE_BY_SIDE;
+        let list_width = if side { width - 48 } else { width };
+        let compact = list_width < FULL_LIST_WIDTH;
+        let build_width = if compact { 16 } else { BUILD_WIDTH };
+        let status_width = if compact {
+            COMPACT_STATUS_WIDTH
         } else {
-            0
+            STATUS_WIDTH
         };
-        let build_column = if build_width > 0 { build_width + 2 } else { 0 };
-        let model_width =
-            width - (MARK_WIDTH + build_column + 2 + SIZE_WIDTH + 2 + STATUS_WIDTH + 1);
-        let build_heading = if build_width > 0 {
-            format!("  {:<build_width$}", "BUILD")
-        } else {
-            String::new()
-        };
-        lines.push(paint(
-            Style::DIM,
-            format!(
-                "{:MARK_WIDTH$}{:<model_width$}{build_heading}  {:>SIZE_WIDTH$}  {}",
-                "", "MODEL", "SIZE", "HOW IT RUNS"
-            ),
-        ));
-
-        let rows = self.rows();
+        let model_width = list_width - (MARK_WIDTH + build_width + SIZE_WIDTH + status_width + 7);
+        let details_width = if side { width - list_width - 1 } else { width };
         let current = self.visible.get(self.cursor).copied();
-        for line in self.offset..self.offset + Self::page(height) {
-            lines.push(match rows.get(line) {
+        let details = if show_details {
+            current.map(|index| {
+                let position = format!("build {} of {}", self.cursor + 1, self.visible.len());
+                self.details(index, &position, details_width)
+            })
+        } else {
+            None
+        };
+        let divider = paint(Style::DIM, "│");
+        let add_row = |lines: &mut Vec<String>, row: String, cells: usize, panel: usize| {
+            if side {
+                let details = details.as_ref().and_then(|lines| lines.get(panel));
+                lines.push(format!(
+                    "{row}{:pad$}{divider}{}",
+                    "",
+                    details.map_or("", String::as_str),
+                    pad = list_width.saturating_sub(cells),
+                ));
+            } else {
+                lines.push(row);
+            }
+        };
+        let columns = format!(
+            "{:MARK_WIDTH$}{:<model_width$}  {:<build_width$}  {:>SIZE_WIDTH$}  {}",
+            "", "MODEL", "BUILD", "DISK", "FIT"
+        );
+        let cells = columns.len();
+        add_row(&mut lines, paint(Style::DIM, columns), cells, 0);
+        let rows = self.rows();
+        for (panel, line) in (self.offset..self.offset + self.page(width, height)).enumerate() {
+            let (row, cells) = match rows.get(line) {
                 Some(Row::Heading {
                     group,
                     selected,
                     total,
-                }) => format!(
-                    " {}{}",
-                    paint(Style::BOLD, group.title()),
-                    paint(Style::DIM, format!("  {selected} of {total} selected"))
+                }) => {
+                    let title = group.title();
+                    let count = format!("  {selected} of {total} selected");
+                    (
+                        format!(
+                            " {}{}",
+                            paint(Style::BOLD, title),
+                            paint(Style::DIM, &count)
+                        ),
+                        1 + title.len() + count.len(),
+                    )
+                }
+                Some(Row::Build(i)) => (
+                    self.row(
+                        *i,
+                        Some(*i) == current,
+                        model_width,
+                        build_width,
+                        status_width,
+                    ),
+                    list_width - 1,
                 ),
-                Some(Row::Build(i)) => self.row(*i, Some(*i) == current, model_width, build_width),
-                None => String::new(),
-            });
+                None if panel == 0 && current.is_none() => {
+                    let text = " No builds match. / Search  f Full RAM  u Use case";
+                    (paint(Style::DIM, text), text.len())
+                }
+                None => (String::new(), 0),
+            };
+            add_row(&mut lines, row, cells, panel + 1);
         }
 
-        match current {
-            Some(i) => {
-                let position = format!("build {} of {}", self.cursor + 1, self.visible.len());
-                lines.extend(self.details(i, &position, width));
-            }
-            None => {
-                lines.push(rule());
-                lines.push(paint(Style::DIM, " No builds match the current filters."));
-                lines.extend([String::new(), String::new(), String::new()]);
-            }
+        if show_details && !side {
+            lines.extend(details.unwrap_or_default());
         }
         lines.push(rule());
         match &self.edit {
             Some(Edit::Location(_)) => {
-                let text = " Type the folder for the downloads. A leading ~ is your home folder.";
+                let text = if self.location.to_str().is_some() {
+                    " Type a folder. A leading ~ means your home folder."
+                } else {
+                    " Non-UTF-8 path. Type a new folder, or Esc to keep it."
+                };
                 lines.push(paint(Style::DIM, text));
                 lines.push(keys(&[("Enter", "accept"), ("Esc", "cancel")]));
             }
             Some(Edit::Search { .. }) => {
-                let text = " Search as you type by repo or filename. Empty search clears it.";
+                let text = " Search by repo or file. Empty search clears it.";
                 lines.push(paint(Style::DIM, text));
                 lines.push(keys(&[("Enter", "keep"), ("Esc", "cancel")]));
             }
+            None if self.help => {
+                lines.push(keys(&[
+                    ("e/s/a", "preset"),
+                    ("n", "clear"),
+                    ("z", "undo"),
+                    ("?", "back"),
+                ]));
+                lines.push(keys(&[
+                    ("↑/↓", "move"),
+                    ("PgUp/PgDn", "page"),
+                    ("Home/End", "jump"),
+                    ("u", "case"),
+                ]));
+            }
             None => {
-                let moving = [
-                    ("Up/Down", "move"),
-                    ("Space", "toggle build"),
+                lines.push(keys(&[
+                    ("↑/↓", "move"),
+                    ("Space", "pick"),
                     ("Enter", "review"),
                     ("/", "search"),
+                ]));
+                lines.push(keys(&[
+                    ("i", "details"),
+                    ("u", "case"),
+                    ("l", "folder"),
+                    ("?", "keys"),
                     ("q", "quit"),
-                ];
-                let presets = [("e", "essential"), ("s", "supported"), ("a", "all")];
-                let other = [("n", "clear all"), ("u", "case"), ("l", "folder")];
-                lines.push(keys(&moving));
-                lines.push(format!(
-                    "{}{}  {}{}",
-                    paint(Style::DIM, " Shown:"),
-                    keys(&presets),
-                    paint(Style::DIM, "│"),
-                    keys(&other)
-                ));
+                ]));
             }
         }
         lines
@@ -646,26 +748,46 @@ impl<'a> State<'a> {
 
     /// Draws the row of candidate `i`.
     ///
-    /// The row under the cursor is drawn as one highlighted bar. `build_width`
-    /// is zero in a window that is too narrow for the build column.
-    fn row(&self, i: usize, current: bool, model_width: usize, build_width: usize) -> String {
+    fn row(
+        &self,
+        i: usize,
+        current: bool,
+        model_width: usize,
+        build_width: usize,
+        status_width: usize,
+    ) -> String {
         let candidate = &self.candidates[i];
         let mark = if self.selected[i] { "[x]" } else { "[ ]" };
-        let id = clip(candidate.model().id(), model_width);
-        let pad = " ".repeat(model_width - id.chars().count());
-        let build = if build_width > 0 {
-            format!(
-                "  {:<build_width$}",
-                clip_left(&build_label(candidate), build_width)
-            )
+        let full_id = candidate.model().id();
+        let compact = status_width == COMPACT_STATUS_WIDTH;
+        let id = if compact {
+            full_id.split_once('/').map_or(full_id, |(_, name)| name)
         } else {
-            String::new()
+            full_id
         };
-        let size = format!("{:.1} GiB", Gib::from_bytes(candidate.bytes() as f64));
-        let (style, status, _) = fit_status(candidate.fit());
+        let id = clip(id, model_width);
+        let pad = " ".repeat(model_width - id.chars().count());
+        let build = format!(
+            "  {:<build_width$}",
+            clip_left(&build_label(candidate), build_width)
+        );
+        let size = clip(
+            &format!("{:.1} GiB", Gib::from_bytes(candidate.bytes() as f64)),
+            SIZE_WIDTH,
+        );
+        let (style, mut status, _) = fit_status(candidate.fit());
+        if compact {
+            status = match candidate.fit() {
+                Some(Fit::Native) => "RAM",
+                Some(Fit::SplitWithRam) => "Split RAM",
+                Some(Fit::TableOnDisk) => "Disk table",
+                Some(Fit::SsdStreaming) => "SSD stream",
+                _ => "No fit",
+            };
+        }
         if current {
             let line =
-                format!(" > {mark} {id}{pad}{build}  {size:>SIZE_WIDTH$}  {status:<STATUS_WIDTH$}");
+                format!(" > {mark} {id}{pad}{build}  {size:>SIZE_WIDTH$}  {status:<status_width$}");
             return paint(Style::SELECTED, line);
         }
         let (publisher, name) = match id.split_once('/') {
@@ -681,7 +803,7 @@ impl<'a> State<'a> {
             "   {mark} {}{name}{pad}{}  {size:>SIZE_WIDTH$}  {}",
             paint(Style::DIM, publisher),
             paint(Style::DIM, build),
-            paint(style, status)
+            paint(style, format!("{status:<status_width$}"))
         )
     }
 
@@ -710,7 +832,10 @@ impl<'a> State<'a> {
         let files = plural(build.files().len(), "file");
         let size = Gib::from_bytes(candidate.bytes() as f64);
         let about_file = format!(" · {} · {files} · {size:.1} GiB", build.format().name());
-        let file = clip_left(build.file(), room - about_file.chars().count());
+        let file = clip_left(
+            build.file(),
+            room.saturating_sub(about_file.chars().count()),
+        );
 
         let (style, _, how) = fit_status(candidate.fit());
         let mut about_run = String::new();
@@ -849,6 +974,9 @@ fn build_label(candidate: &Candidate<'_>) -> String {
 ///
 /// The end of a path is the part the user is typing.
 fn clip_left(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     let count = text.chars().count();
     if count <= width {
         return text.to_owned();
@@ -880,7 +1008,7 @@ pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
     }
     if editing {
         return match key.code {
-            KeyCode::Char(c) => Some(Action::Insert(c)),
+            KeyCode::Char(c) if !c.is_control() => Some(Action::Insert(c)),
             KeyCode::Backspace => Some(Action::Delete),
             KeyCode::Enter => Some(Action::Accept),
             KeyCode::Esc => Some(Action::Cancel),
@@ -899,6 +1027,9 @@ pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
         KeyCode::Char('s') => Some(Action::Select(Preset::Supported)),
         KeyCode::Char('a') => Some(Action::Select(Preset::All)),
         KeyCode::Char('n') => Some(Action::Clear),
+        KeyCode::Char('z') => Some(Action::Undo),
+        KeyCode::Char('i') => Some(Action::Details),
+        KeyCode::Char('?') => Some(Action::Help),
         KeyCode::Char('u') => Some(Action::NextUseCase),
         KeyCode::Char('f') => Some(Action::ToggleFit),
         KeyCode::Char('l') => Some(Action::EditLocation),
@@ -909,54 +1040,41 @@ pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
     }
 }
 
-/// Restores the terminal when dropped, also when the screen stops with an
-/// error.
-struct Terminal;
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        restore_terminal();
-    }
-}
-
 /// Shows the screen until the user requests a review or leaves.
 ///
 /// `free` returns the free space of a download location. It is called at
-/// the start and each time the user changes the location. `problems`
-/// returns why a location cannot take a selection. It is called when the
-/// user requests a review: with a problem the screen stays open and shows
-/// it, so that the selection is not lost. `refresh` is polled while pending,
-/// so new popularity numbers appear without a keypress.
+/// the start and each time the user changes the location. `start_refresh`
+/// is called after the list is first drawn. Its request is polled while
+/// pending, so new popularity numbers appear without a keypress.
 ///
 /// # Errors
 ///
 /// Returns an error when the terminal cannot be read or written.
-pub(crate) fn run(
+pub fn run<'a>(
+    screen: &mut Screen,
     state: &mut State<'_>,
-    free: impl Fn(&str) -> Option<Gib>,
-    problems: impl Fn(&str, &[Candidate<'_>], &[bool]) -> Vec<String>,
-    mut refresh: Option<&mut Refresh<'_>>,
+    free: impl Fn(&OsStr) -> Option<Gib>,
+    refresh: &mut Option<Refresh<'a>>,
+    start_refresh: impl FnOnce(Option<&Popularity>) -> Option<Refresh<'a>>,
 ) -> io::Result<Flow> {
+    let mut start_refresh = Some(start_refresh);
     state.set_free(free(state.location()));
-    enter_full_screen()?;
-    let _terminal = Terminal;
-    let mut out = io::stdout();
     'draw: loop {
-        let (width, height) = terminal::size()?;
-        let (width, height) = (usize::from(width), usize::from(height));
+        let (width, height) = Screen::size()?;
         // The window may have a new size.
-        state.scroll(State::page(height));
-        queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-        for (row, line) in state.render(width, height).iter().enumerate() {
-            let Ok(row) = u16::try_from(row) else { break };
-            queue!(out, MoveTo(0, row), Print(line))?;
+        state.scroll(state.page(width, height));
+        screen.draw(&state.render(width, height))?;
+        if fits(width, height)
+            && refresh.is_none()
+            && let Some(start) = start_refresh.take()
+        {
+            *refresh = start(state.popularity.as_ref());
         }
-        out.flush()?;
 
-        while let Some(pending) = refresh.as_deref_mut() {
+        while let Some(pending) = refresh.as_mut() {
             match pending.poll() {
                 Poll::Ready(popularity) => {
-                    refresh = None;
+                    *refresh = None;
                     if let Some(popularity) = popularity {
                         state.popularity = Some(popularity);
                         continue 'draw;
@@ -980,15 +1098,20 @@ pub(crate) fn run(
         };
         let location = (action == Action::Accept && matches!(state.edit, Some(Edit::Location(_))))
             .then(|| state.location().to_owned());
-        match state.apply(action, State::page(height)) {
-            Flow::Continue => {}
-            Flow::Download => {
-                let found = problems(state.location(), state.candidates(), state.selected());
-                if found.is_empty() {
-                    return Ok(Flow::Download);
-                }
-                state.set_problem(found.join(" "));
+        if state.detail_view(width, height) {
+            match action {
+                Action::Details | Action::Cancel => state.details = Some(false),
+                Action::Interrupt => return Ok(Flow::Interrupt),
+                _ => {}
             }
+            continue;
+        }
+        if action == Action::Details {
+            state.details = Some(!state.show_details(width, height));
+            continue;
+        }
+        match state.apply(action, state.page(width, height)) {
+            Flow::Continue => {}
             flow => return Ok(flow),
         }
         if location.is_some_and(|location| state.location() != location) {
@@ -1057,7 +1180,7 @@ mod tests {
             select::candidates(catalogue, saved),
             UseCase::All,
             "Test machine",
-            "~/models",
+            OsStr::new("~/models"),
             None,
         )
     }
@@ -1108,22 +1231,25 @@ mod tests {
     }
 
     #[test]
-    fn the_use_case_filters_the_list_and_drops_hidden_selections() {
+    fn the_use_case_filters_the_list_without_dropping_hidden_selections() {
         let catalogue = catalogue();
         let saved = saved();
         let mut state = state(&catalogue, &saved);
         state.apply(Action::Select(Preset::All), 5);
         state.apply(Action::NextUseCase, 5);
-        assert_eq!(picked(&state), ["sec/one", "sec/two"]);
         let lines = state.render(100, 20).join("\n");
         assert!(lines.contains("[security]"));
         assert!(lines.contains("sec/two") && !lines.contains("gen/four"));
-        assert!(lines.contains("2 builds, 3.0 GiB"));
+        assert!(lines.contains("5 builds, 15.0 GiB (3 hidden)"));
 
         state.apply(Action::NextUseCase, 5);
-        assert!(picked(&state).is_empty());
+        assert_eq!(picked(&state).len(), 5);
         let lines = state.render(100, 20).join("\n");
         assert!(lines.contains("[coding]") && lines.contains("gen/four"));
+        assert!(lines.contains("(2 hidden)"));
+        state.apply(Action::Clear, 5);
+        state.apply(Action::Undo, 5);
+        assert_eq!(picked(&state).len(), 5);
     }
 
     #[test]
@@ -1131,7 +1257,7 @@ mod tests {
         let catalogue = catalogue();
         let saved = saved();
         let mut state = state(&catalogue, &saved);
-        let page = State::page(24);
+        let page = state.page(MIN_WIDTH, 24);
         state.apply(Action::Toggle, page);
 
         for (query, found) in [
@@ -1169,7 +1295,7 @@ mod tests {
         let catalogue = catalogue();
         let saved = saved();
         let mut state = state(&catalogue, &saved);
-        let page = State::page(24);
+        let page = state.page(MIN_WIDTH, 24);
         state.apply(Action::Toggle, page);
         state.apply(Action::EditSearch, page);
         for c in "gen/".chars() {
@@ -1196,10 +1322,10 @@ mod tests {
         let catalogue = catalogue();
         let saved = saved();
         let mut state = state(&catalogue, &saved);
-        let page = State::page(24);
+        let page = state.page(MIN_WIDTH, 24);
         state.apply(Action::ToggleFit, page);
         let lines = state.render(MIN_WIDTH, 24).join("\n");
-        assert!(lines.contains("fits in memory: on"));
+        assert!(lines.contains("full RAM: on"));
         assert!(lines.contains("build 1 of 1") && lines.contains("sec/one"));
         state.apply(Action::Select(Preset::All), page);
         assert_eq!(picked(&state), ["sec/one"]);
@@ -1277,18 +1403,43 @@ mod tests {
         state.apply(Action::Insert('q'), 5);
         assert!(state.render(100, 20)[1].contains("~/modelq_"));
         state.apply(Action::Cancel, 5);
-        assert_eq!(state.location(), "~/models");
+        assert_eq!(state.location(), OsStr::new("~/models"));
 
         state.apply(Action::EditLocation, 5);
         for c in "/2".chars() {
             state.apply(Action::Insert(c), 5);
         }
         assert_eq!(state.apply(Action::Accept, 5), Flow::Continue);
-        assert_eq!(state.location(), "~/models/2");
+        assert_eq!(state.location(), OsStr::new("~/models/2"));
         assert!(!state.is_editing());
         // Ctrl-C in the editor stops the command, as in the list.
         state.apply(Action::EditLocation, 5);
         assert_eq!(state.apply(Action::Interrupt, 5), Flow::Interrupt);
+    }
+
+    #[test]
+    fn editing_a_location_uses_native_text_not_the_rendered_label() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let location = OsStr::new("/disk/with\ttab ");
+        let mut state = State::new(Vec::new(), UseCase::All, "", location, None);
+        state.apply(Action::EditLocation, 5);
+        assert!(!state.render(100, 20)[1].contains('\t'));
+        state.apply(Action::Accept, 5);
+        assert_eq!(state.location(), location);
+
+        state.apply(Action::EditLocation, 5);
+        for c in "/next ".chars() {
+            state.apply(Action::Insert(c), 5);
+        }
+        state.apply(Action::Accept, 5);
+        assert_eq!(state.location(), OsStr::new("/disk/with\ttab /next "));
+
+        let location = OsStr::from_bytes(b"/disk/non-utf8-\xff");
+        let mut state = State::new(Vec::new(), UseCase::All, "", location, None);
+        state.apply(Action::EditLocation, 5);
+        state.apply(Action::Accept, 5);
+        assert_eq!(state.location(), location);
     }
 
     #[test]
@@ -1300,29 +1451,16 @@ mod tests {
         state.apply(Action::Select(Preset::Essential), 10);
         let lines = state.render(100, 24);
         assert_eq!(lines.len(), 24);
-        assert_eq!(lines[0], " sea-oracle download  for Test machine");
+        assert!(lines[0].contains("sea-oracle / Browse") && lines[0].ends_with("Test machine"));
         assert_eq!(lines[1], " Location  ~/models  3.5 GiB free");
-        // 1 GiB and 3 GiB are selected, which is more than the 3.5 GiB free.
-        assert_eq!(
-            lines[2],
-            " Selected  2 builds, 4.0 GiB  more than the free space"
-        );
-        assert!(lines[3].contains("[all]") && lines[3].contains("fits in memory: off"));
+        // Browse does not warn from the catalogue size; Review considers existing files.
+        assert!(lines[2].contains("2 builds, 4.0 GiB") && !lines[2].contains("free space"));
+        assert!(lines[3].contains("[all]") && lines[3].contains("full RAM: off"));
         assert_eq!(lines[4], " Search    no filter");
         assert!(lines.iter().all(|line| line.chars().count() <= 100));
-        // What Enter found is shown in place of the hint, until the next key.
-        state.set_problem("The location has too little free space for 4.0 GiB.".to_owned());
-        assert_eq!(
-            state.render(100, 24)[2],
-            " Selected  2 builds, 4.0 GiB  The location has too little free space for 4.0 GiB."
-        );
-        let narrow = state.render(72, 24);
-        assert!(narrow[2].ends_with('…') && narrow[2].chars().count() <= 72);
-        state.apply(Action::Down, 5);
-        assert_eq!(
-            state.render(100, 24)[2],
-            " Selected  2 builds, 4.0 GiB  more than the free space"
-        );
+        state.apply(Action::Clear, 5);
+        state.apply(Action::Accept, 5);
+        assert!(state.render(MIN_WIDTH, 24)[2].contains("Select a build with Space"));
     }
 
     #[test]
@@ -1334,12 +1472,12 @@ mod tests {
         state.apply(Action::Down, 10);
         let lines = state.render(100, 24);
         let columns: Vec<&str> = lines[5].split_whitespace().collect();
-        assert_eq!(columns, ["MODEL", "BUILD", "SIZE", "HOW", "IT", "RUNS"]);
+        assert_eq!(columns, ["MODEL", "BUILD", "DISK", "FIT"]);
         assert_eq!(lines[6], " Essential models that run  2 of 2 selected");
         // The columns of a window of 100: 37 for the model, 22 for the
         // build, 10 for the size.
         assert_eq!(
-            lines[7],
+            lines[7].trim_end(),
             format!(
                 "   [x] {:<37}  {:<22}  {:>10}  runs natively",
                 "sec/one", "one", "1.0 GiB"
@@ -1352,21 +1490,22 @@ mod tests {
         assert_eq!(lines[8].chars().count(), 99);
         assert_eq!(lines[9], " Other models that run  0 of 2 selected");
         assert!(lines[10].starts_with("   [ ] sec/two"));
-        assert!(lines[11].ends_with("4.0 GiB  SSD streaming"));
+        assert!(lines[11].trim_end().ends_with("4.0 GiB  SSD streaming"));
         assert_eq!(lines[12], " Models that do not run  0 of 1 selected");
-        assert!(lines[13].ends_with(&format!(
+        assert!(lines[13].trim_end().ends_with(&format!(
             "{:<22}  {:>10}  does not run",
             "safetensors files", "5.0 GiB"
         )));
         assert_eq!(lines[14], "");
 
-        // A narrow window has no build column.
+        // Compact rows keep the variant and disk size, not the publisher prefix.
         let narrow = state.render(MIN_WIDTH, 24);
-        assert!(!narrow[5].contains("BUILD"));
-        assert_eq!(
-            narrow[7],
-            format!("   [x] {:<33}  {:>10}  runs natively", "sec/one", "1.0 GiB")
-        );
+        assert!(narrow[5].contains("BUILD"));
+        assert!(narrow[7].starts_with("   [x] one") && !narrow[7].contains("sec/"));
+        assert!(narrow[7].trim_end().ends_with("1.0 GiB  RAM"));
+        let wide = state.render(SIDE_BY_SIDE, 16);
+        assert!(wide[6..11].iter().any(|line| line.contains("│ File")));
+        assert!(wide.iter().all(|line| line.chars().count() < SIDE_BY_SIDE));
     }
 
     #[test]
@@ -1394,10 +1533,7 @@ mod tests {
             " Trust  credibility high · publisher not verified"
         );
         assert_eq!(lines[21], format!(" {}", "─".repeat(98)));
-        assert_eq!(
-            lines[22],
-            " Up/Down move  Space toggle build  Enter review  / search  q quit"
-        );
+        assert_eq!(lines[22], " ↑/↓ move  Space pick  Enter review  / search");
 
         // The last build does not run, is not essential and has two files.
         state.apply(Action::Last, 10);
@@ -1446,7 +1582,7 @@ mod tests {
             select::candidates(&catalogue, &saved),
             UseCase::All,
             "Test machine",
-            "~/models",
+            OsStr::new("~/models"),
             live,
         );
         state.apply(Action::Down, 10);
@@ -1472,7 +1608,7 @@ mod tests {
         let mut state = state(&catalogue, &saved);
         state.apply(Action::Last, 10);
         let lines = state.render(MIN_WIDTH, 24);
-        assert!(lines[13].contains("lab/a-model-with-a-very-long-n") && lines[13].contains('…'));
+        assert!(lines[13].contains("a-model-…"));
         assert!(lines[16].contains('…') && lines[16].ends_with(" build 5 of 5 ──"));
         assert!(lines.iter().all(|line| line.chars().count() <= MIN_WIDTH));
         assert!(state.render(40, 24)[0].contains("too small"));

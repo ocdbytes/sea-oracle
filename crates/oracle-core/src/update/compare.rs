@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::catalogue::gguf_shard;
 use crate::download::{self, DownloadError, Transfer};
 use crate::installed::InstalledFile;
 use crate::update::Listing;
@@ -125,16 +126,7 @@ pub fn space_needed(files: impl IntoIterator<Item = (u64, u64)>) -> u64 {
 /// The files of one sharded build differ only in this suffix. `models.md`
 /// section 11.9 has the rule.
 fn without_shard(path: &str) -> String {
-    const SUFFIX: usize = "-00001-of-00003".len();
-    let shard = path.strip_suffix(".gguf").and_then(|stem| {
-        let start = stem.len().checked_sub(SUFFIX)?;
-        let suffix = stem.get(start..)?.as_bytes();
-        let digits = |range: std::ops::Range<usize>| suffix[range].iter().all(u8::is_ascii_digit);
-        let matches =
-            suffix[0] == b'-' && digits(1..6) && &suffix[6..10] == b"-of-" && digits(10..15);
-        matches.then(|| format!("{}.gguf", &stem[..start]))
-    });
-    shard.unwrap_or_else(|| path.to_owned())
+    gguf_shard(path).map_or_else(|| path.to_owned(), |(base, _)| format!("{base}.gguf"))
 }
 
 /// Compares the recorded files of one build with the files that Hugging

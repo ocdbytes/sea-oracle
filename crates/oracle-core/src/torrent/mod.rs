@@ -12,7 +12,7 @@
 //!   torrent is only a transport.
 //! - [`seed()`] uploads files that are already on disk, until it is stopped.
 //!   It reads them where they are, through the storage `InPlace`, and
-//!   writes nothing to them.
+//!   writes nothing to them. A timed session uploads only after preparation.
 //! - `keep` writes the file list of a torrent to a torrent file, which
 //!   [`seed()`] reads in place of an answer from peers.
 //!
@@ -29,7 +29,9 @@ use std::time::Duration;
 
 pub(crate) use fetch::fetch;
 pub(crate) use keep::keep;
-pub use seed::{Seed, Seeding, seed};
+pub use seed::{
+    Seed, SeedFile, SeedPeer, SeedPhase, SeedTorrent, Seeding, seed, seed_with_details,
+};
 
 /// How long a torrent may deliver no byte before the download of its files
 /// gives up. Peers get the same time to give the file list of a torrent.

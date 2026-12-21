@@ -33,7 +33,7 @@ pub(crate) struct Args {
     #[command(flatten)]
     location: paths::Location,
 
-    /// Stop after this many minutes [default: run until Ctrl-C]
+    /// Seed for this many minutes after preparation [default: run until Ctrl-C]
     #[arg(long, value_name = "N")]
     minutes: Option<u64>,
 
@@ -58,7 +58,7 @@ fn status(seeded: usize, peers: u32, uploaded: u64) -> String {
 ///
 /// The index is asked only for the repos without a torrent file in the
 /// location.
-fn seeds_of(found: &Seedable, root: &Path) -> Result<(Vec<Seed>, usize)> {
+fn seeds_of<'a>(found: &'a Seedable, root: &Path, dashboard: bool) -> Result<Discovery<'a>> {
     let dim = |text: String| paint(Style::DIM, text);
     if found.refused() > 0 {
         let text = format!(
@@ -111,7 +111,11 @@ fn seeds_of(found: &Seedable, root: &Path) -> Result<(Vec<Seed>, usize)> {
         outln!("{}", dim(text));
     }
     let listed = mirror::lookup(&asked);
-    let mut seeds = Vec::new();
+    let mut discovery = Discovery {
+        seeds: Vec::new(),
+        names: Vec::new(),
+        asked: asked.len(),
+    };
     for ((repo, transfers), stored) in found.repos().iter().zip(stored) {
         let magnet = listed
             .as_deref()
@@ -141,9 +145,18 @@ fn seeds_of(found: &Seedable, root: &Path) -> Result<(Vec<Seed>, usize)> {
                 gib(bytes)
             ))
         );
-        seeds.push(Seed::new(stored, magnet, &wanted));
+        if dashboard {
+            discovery.names.push(repo);
+        }
+        discovery.seeds.push(Seed::new(stored, magnet, &wanted));
     }
-    Ok((seeds, asked.len()))
+    Ok(discovery)
+}
+
+struct Discovery<'a> {
+    seeds: Vec<Seed>,
+    names: Vec<&'a str>,
+    asked: usize,
 }
 
 /// Prints the last state of a seeding session, and the torrents that were
@@ -188,13 +201,13 @@ pub(crate) fn run(args: &Args) -> Result<()> {
         return Ok(());
     };
     let found = installed.seedable(&Catalogue::load()?, &root)?;
-    let screen = if args.plain {
-        None
-    } else {
-        let info = vec![format!("Location  {}", paths::display(&root))];
-        live::start("sea-oracle seed", info, "")
-    };
-    let (seeds, asked) = seeds_of(&found, &root)?;
+    let dashboard = !args.plain && crate::interactive();
+    // Discovery prints the address disclosure before making the request.
+    let Discovery {
+        seeds,
+        names,
+        asked,
+    } = seeds_of(&found, &root, dashboard)?;
     if seeds.is_empty() {
         outln!("No downloaded build can be seeded.");
         return Ok(());
@@ -214,21 +227,22 @@ pub(crate) fn run(args: &Args) -> Result<()> {
          address."
     );
     outln!("\n{}", paint(Style::DIM, text));
+    let screen = if dashboard {
+        let info = vec![format!("Location  {}", paths::display(&root))];
+        live::start_seed(info, names, crate::terminal::interrupt_foreground)
+    } else {
+        None
+    };
     let limit = args
         .minutes
         .map(|minutes| Duration::from_secs(minutes.saturating_mul(60)));
     let terminal = std::io::stdout().is_terminal();
-    live::stage(vec!["Checking the files against their torrents".to_owned()]);
     let mut drawn = 0usize;
-    let last = torrent::seed(&root, &seeds, limit, |state| {
-        // An open screen shows the state. Without one, the line is redrawn
-        // in place on a terminal, and printed once at the end otherwise.
-        let shown = live::stage(vec![
-            format!("Seeding {}", plural(state.seeded(), "torrent")),
-            format!("{} connected", plural(state.peers() as usize, "peer")),
-            format!("{} uploaded", file_size(state.uploaded())),
-        ]);
-        if terminal && !shown {
+    let active = || screen.is_some() && live::seed_active();
+    let on_status = |state: Seeding| {
+        // An open screen uses detailed samples. Otherwise redraw the plain
+        // line on a terminal, or print it once at the end when redirected.
+        if terminal && state.seeded() > 0 && !active() {
             // A line wider than the window would wrap, and each redraw would
             // add a row.
             let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
@@ -240,8 +254,13 @@ pub(crate) fn run(args: &Args) -> Result<()> {
             out!("\r{line}{:pad$}", "", pad = drawn.saturating_sub(length));
             drawn = length;
         }
-    })?;
+    };
+    let last =
+        torrent::seed_with_details(&root, &seeds, limit, on_status, active, live::seed_status)?;
     drop(screen);
+    if last.interrupted() && last.seeded() == 0 {
+        return Err(crate::terminal::Interrupted.into());
+    }
     report(last, drawn > 0, &root);
     Ok(())
 }

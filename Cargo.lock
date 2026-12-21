@@ -2144,18 +2144,19 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oracle-cli"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "clap",
  "crossterm",
  "oracle-core",
+ "oracle-tui",
  "serde_json",
  "signal-hook",
 ]
 
 [[package]]
 name = "oracle-core"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "librqbit",
@@ -2168,6 +2169,15 @@ dependencies = [
  "tokio",
  "url",
  "yaml-edit",
+]
+
+[[package]]
+name = "oracle-tui"
+version = "0.0.7"
+dependencies = [
+ "clap",
+ "crossterm",
+ "oracle-core",
 ]
 
 [[package]]

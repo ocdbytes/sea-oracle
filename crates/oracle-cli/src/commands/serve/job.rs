@@ -14,7 +14,7 @@ use crate::{paths, terminal};
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
     #[command(subcommand)]
-    action: Action,
+    action: Option<Action>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -27,6 +27,8 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Open the interactive dashboard for serving jobs
+    Ui,
     /// Show the OS state and optionally check HTTP readiness
     Status(StatusArgs),
     /// Start the job without changing its login policy
@@ -113,7 +115,8 @@ struct Run {
 }
 
 pub(super) fn run(args: &Args) -> Result<()> {
-    if let Action::Run(run) = &args.action {
+    let action = args.action.as_ref().unwrap_or(&Action::Ui);
+    if let Action::Run(run) = action {
         let cancel = crate::serve_cancellation()?;
         let status = Jobs::open(&run.home)?.run(&run.name, &cancel)?;
         std::process::exit(
@@ -125,7 +128,24 @@ pub(super) fn run(args: &Args) -> Result<()> {
     let home =
         paths::oracle_home().ok_or("Set SEA_ORACLE_HOME or HOME before managing serving jobs")?;
     let jobs = Jobs::open(&home)?;
-    match &args.action {
+    match action {
+        Action::Ui if crate::interactive() => {
+            crate::restore_terminal_at_the_end();
+            match oracle_tui::serve::run(jobs) {
+                Ok(oracle_tui::serve::Exit::Quit) => {}
+                Ok(oracle_tui::serve::Exit::Interrupted) => {
+                    return Err(terminal::Interrupted.into());
+                }
+                Err(error) => {
+                    if let Some(io) = error.downcast_ref::<io::Error>()
+                        && io.kind() == io::ErrorKind::BrokenPipe
+                    {
+                        crate::stdout_failed(io);
+                    }
+                    return Err(error);
+                }
+            }
+        }
         Action::Create(args) => {
             let draft = jobs.review(&args.job.name, false, args.launch.install(), false, |_| {
                 args.launch.request(Some(&args.model), None)
@@ -149,9 +169,9 @@ pub(super) fn run(args: &Args) -> Result<()> {
             )?;
             apply(draft, &args.job.name, args.launch.dry_run)?;
         }
-        Action::List { json } => {
+        Action::List { .. } | Action::Ui => {
             let list = jobs.list()?;
-            if *json {
+            if matches!(action, Action::List { json: true }) {
                 outln!("{}", paint(Style::PLAIN, serde_json::to_string(&list)?));
             } else if list.is_empty() {
                 outln!("{}", paint(Style::DIM, "No serving jobs defined."));

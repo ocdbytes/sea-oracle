@@ -1,15 +1,16 @@
 //! Uploading files that are on disk to other peers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use librqbit::storage::StorageFactoryExt;
 use librqbit::{AddTorrentOptions, ManagedTorrent, Session};
 use tokio::task::block_in_place;
+use tokio::time::{self, Interval, MissedTickBehavior};
 
 use crate::download::{DownloadError, Transfer};
 use crate::torrent::keep::keep_recorded;
@@ -48,6 +49,7 @@ pub struct Seeding {
     rejected: usize,
     peers: u32,
     uploaded: u64,
+    interrupted: bool,
 }
 
 impl Seeding {
@@ -79,6 +81,69 @@ impl Seeding {
     pub fn uploaded(&self) -> u64 {
         self.uploaded
     }
+
+    /// Returns whether Ctrl-C stopped the session.
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+}
+
+/// What a torrent is currently doing in the seeding session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedPhase {
+    /// The torrent is queued for preparation.
+    Queued,
+    /// The session is waiting for peers to give the torrent's file list.
+    Waiting,
+    /// The local files are being checked.
+    Checking,
+    /// The checked files are ready but not yet available to peers.
+    Ready,
+    /// The checked files are available to peers.
+    Seeding,
+    /// No file list was available.
+    Unlisted,
+    /// No local file matched, or the piece check failed.
+    Rejected,
+}
+
+/// A local file matched by path and size and checked against its torrent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SeedFile {
+    /// Path inside the repo.
+    pub path: String,
+    /// Size of the checked file.
+    pub bytes: u64,
+}
+
+/// A connected peer of one torrent.
+#[derive(Debug)]
+pub struct SeedPeer {
+    /// Numeric endpoint, intended for opt-in displays only.
+    pub address: SocketAddr,
+    /// Bytes uploaded to this endpoint according to the torrent client.
+    pub uploaded: u64,
+}
+
+/// A detailed sample of one torrent.
+#[derive(Debug)]
+pub struct SeedTorrent {
+    /// Index in the input slice of seeds.
+    pub index: usize,
+    /// Current lifecycle phase.
+    pub phase: SeedPhase,
+    /// Only the files actually matched and verified for upload.
+    pub files: Arc<[SeedFile]>,
+    /// Bytes uploaded by this torrent since it started.
+    pub uploaded: u64,
+    /// Connected peer details, ordered by numeric endpoint.
+    pub peers: Vec<SeedPeer>,
+}
+
+struct Observer<'a> {
+    active: &'a dyn Fn() -> bool,
+    show: &'a mut dyn FnMut(Seeding, Vec<SeedTorrent>),
+    torrents: Vec<(SeedPhase, Arc<[SeedFile]>)>,
 }
 
 /// Uploads the files of `seeds` to other peers, until Ctrl-C or until
@@ -88,8 +153,10 @@ impl Seeding {
 /// `root`, or asked from peers when that file is not there. The files are
 /// read where they are, and nothing is written to them. A torrent is seeded
 /// only when all of its files that are on disk pass the check of the
-/// library. `on_status` is called once a second while the torrents are
-/// seeded.
+/// library. When a limit is given, preparation finishes before the upload
+/// period starts. Without a limit, checked torrents can upload while the
+/// rest are prepared. `on_status` receives aggregate samples throughout
+/// the session.
 ///
 /// # Errors
 ///
@@ -99,29 +166,73 @@ pub fn seed(
     root: &Path,
     seeds: &[Seed],
     limit: Option<Duration>,
+    on_status: impl FnMut(Seeding),
+) -> Result<Seeding, DownloadError> {
+    run(root, seeds, limit, on_status, None)
+}
+
+/// Like [`seed`], with a detailed view in addition to the plain status.
+///
+/// While `active` returns true, `show` receives the torrent states during
+/// preparation and the torrent and peer counters while uploading. Return
+/// false from `active` to stop collecting details without stopping uploads.
+///
+/// # Errors
+///
+/// Returns the same errors as [`seed`].
+pub fn seed_with_details(
+    root: &Path,
+    seeds: &[Seed],
+    limit: Option<Duration>,
+    on_status: impl FnMut(Seeding),
+    active: impl Fn() -> bool,
+    mut show: impl FnMut(Seeding, Vec<SeedTorrent>),
+) -> Result<Seeding, DownloadError> {
+    let observer = active().then(|| Observer {
+        active: &active,
+        show: &mut show,
+        torrents: Vec::new(),
+    });
+    run(root, seeds, limit, on_status, observer)
+}
+
+fn run(
+    root: &Path,
+    seeds: &[Seed],
+    limit: Option<Duration>,
     mut on_status: impl FnMut(Seeding),
+    observer: Option<Observer<'_>>,
 ) -> Result<Seeding, DownloadError> {
     runtime()?.block_on(async {
         // The session writes no file: every torrent has its own storage.
-        let session = session(&std::env::temp_dir(), options(true, true)).await?;
-        let result = seed_in(&session, root, seeds, limit, &mut on_status).await;
+        let folder = std::env::temp_dir();
+        let stop = tokio::signal::ctrl_c();
+        tokio::pin!(stop);
+        let session = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(Seeding { interrupted: true, ..Seeding::default() }),
+            result = session(&folder, options(true, true)) => result?,
+        };
+        let mut progress = Progress::new(&mut on_status, observer);
+        let result = seed_in(&session, root, seeds, limit, &mut progress, stop).await;
         session.stop().await;
         result
     })
 }
 
-/// Adds the torrent of the torrent file `torrent` for the files of `seed`,
-/// and checks these files against it.
-///
-/// Returns the torrent, which then uploads, when the torrent holds at least
-/// one of the files and each file that it holds passes the check. `peers`
-/// are peers of the torrent that are already known.
-async fn start(
+struct Checked {
+    handle: Arc<ManagedTorrent>,
+    files: Option<Arc<[SeedFile]>>,
+}
+
+/// Adds a paused torrent and checks its wanted files on disk.
+async fn check(
     session: &Arc<Session>,
     seed: &Seed,
     torrent: &[u8],
     peers: Vec<SocketAddr>,
-) -> Result<Option<Arc<ManagedTorrent>>, DownloadError> {
+    details: Option<&dyn Fn() -> bool>,
+) -> Result<Option<Checked>, DownloadError> {
     let wanted: Vec<(&str, u64)> = seed
         .files
         .iter()
@@ -130,7 +241,7 @@ async fn start(
     // A torrent file of the location that cannot be read holds no file.
     let found = indices(torrent, &wanted).unwrap_or_default();
     let mut files = HashMap::new();
-    for (index, file) in found.into_iter().zip(&seed.files) {
+    for (index, file) in found.iter().copied().zip(&seed.files) {
         if let Some(index) = index {
             let opened = block_in_place(|| File::open(file.target())).map_err(|source| {
                 DownloadError::Io {
@@ -144,6 +255,7 @@ async fn start(
     if files.is_empty() {
         return Ok(None);
     }
+    let matched = files.len();
     let options = AddTorrentOptions {
         only_files: Some(files.keys().copied().collect()),
         initial_peers: Some(peers),
@@ -163,18 +275,138 @@ async fn start(
     if !handle.stats().finished {
         return Ok(None);
     }
-    session.unpause(&handle).await.map_err(failed)?;
-    Ok(Some(handle))
+    let files = details.filter(|active| active()).map(|_| {
+        let mut seen = HashSet::with_capacity(matched);
+        found
+            .into_iter()
+            .zip(&seed.files)
+            .filter(|(index, _)| index.is_some_and(|index| seen.insert(index)))
+            .map(|(_, file)| SeedFile {
+                path: file.path().to_owned(),
+                bytes: file.bytes(),
+            })
+            .collect()
+    });
+    Ok(Some(Checked { handle, files }))
 }
 
-/// Does the work of [`seed`] in a session that is running.
-async fn seed_in(
+struct Progress<'status, 'view> {
+    state: Seeding,
+    // Checked torrents in activation order; the first `state.seeded` are live.
+    handles: Vec<(usize, Arc<ManagedTorrent>)>,
+    ticks: Interval,
+    on_status: &'status mut dyn FnMut(Seeding),
+    observer: Option<Observer<'view>>,
+}
+
+impl<'status, 'view> Progress<'status, 'view> {
+    fn new(on_status: &'status mut dyn FnMut(Seeding), observer: Option<Observer<'view>>) -> Self {
+        let mut ticks = time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            state: Seeding::default(),
+            handles: Vec::new(),
+            ticks,
+            on_status,
+            observer,
+        }
+    }
+
+    fn phase(&mut self, index: usize, phase: SeedPhase) {
+        if let Some(view) = &mut self.observer {
+            view.torrents[index].0 = phase;
+            if (view.active)() {
+                self.publish();
+            }
+        }
+    }
+
+    async fn activate(&mut self, session: &Arc<Session>) -> Result<(), DownloadError> {
+        let (index, handle) = &self.handles[self.state.seeded];
+        let index = *index;
+        session.unpause(handle).await.map_err(failed)?;
+        self.state.seeded += 1;
+        self.phase(index, SeedPhase::Seeding);
+        // Poll the outer stop and budget before activating or checking more.
+        tokio::task::yield_now().await;
+        Ok(())
+    }
+
+    /// Publishes aggregate counters independently of optional per-peer details.
+    fn publish(&mut self) {
+        self.state.peers = 0;
+        self.state.uploaded = 0;
+        let observer = self
+            .observer
+            .as_mut()
+            .filter(|observer| (observer.active)());
+        let mut details: Option<Vec<SeedTorrent>> = observer.as_ref().map(|observer| {
+            observer
+                .torrents
+                .iter()
+                .enumerate()
+                .map(|(index, (phase, files))| SeedTorrent {
+                    index,
+                    phase: *phase,
+                    files: Arc::clone(files),
+                    uploaded: 0,
+                    peers: Vec::new(),
+                })
+                .collect()
+        });
+        for (index, handle) in self.handles.iter().take(self.state.seeded) {
+            let stats = handle.stats();
+            self.state.peers += stats
+                .live
+                .as_ref()
+                .map_or(0, |live| live.snapshot.peer_stats.live);
+            self.state.uploaded += stats.uploaded_bytes;
+            if let Some(details) = &mut details {
+                let torrent = &mut details[*index];
+                torrent.uploaded = stats.uploaded_bytes;
+                if let Some(live) = handle.live() {
+                    torrent.peers = live
+                        .per_peer_stats_snapshot(Default::default())
+                        .peers
+                        .into_iter()
+                        .filter_map(|(address, peer)| {
+                            Some(SeedPeer {
+                                address: address.parse().ok()?,
+                                uploaded: peer.counters.uploaded_bytes,
+                            })
+                        })
+                        .collect();
+                    torrent.peers.sort_unstable_by_key(|peer| peer.address);
+                }
+            }
+        }
+        (self.on_status)(self.state);
+        if let (Some(observer), Some(details)) = (observer, details) {
+            (observer.show)(self.state, details);
+        }
+    }
+
+    async fn preparing<T>(&mut self, future: impl Future<Output = T>) -> T {
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.ticks.tick() => self.publish(),
+                result = &mut future => return result,
+            }
+        }
+    }
+}
+
+/// Resolves file lists and checks local files. Untimed sessions can already
+/// upload checked torrents while other torrents are preparing.
+async fn prepare(
     session: &Arc<Session>,
     root: &Path,
     seeds: &[Seed],
-    limit: Option<Duration>,
-    on_status: &mut impl FnMut(Seeding),
-) -> Result<Seeding, DownloadError> {
+    upload_early: bool,
+    progress: &mut Progress<'_, '_>,
+) -> Result<(), DownloadError> {
     // The file lists are asked for at the same time, so that torrents
     // without a peer cost one wait together, and not one wait each.
     let asked: Vec<_> = seeds
@@ -190,66 +422,127 @@ async fn seed_in(
             }))
         })
         .collect();
-    let mut handles = Vec::new();
-    let mut state = Seeding::default();
-    for (seed, asked) in seeds.iter().zip(asked) {
+    if let Some(observer) = &mut progress.observer {
+        observer
+            .torrents
+            .resize(seeds.len(), (SeedPhase::Queued, Arc::default()));
+    }
+    for (index, (seed, asked)) in seeds.iter().zip(asked).enumerate() {
         let from_peers = asked.is_some();
-        let (torrent, peers) = match asked {
-            Some(asked) => match asked.await {
-                Ok(Ok(listed)) => (listed.torrent_bytes.to_vec(), listed.seen_peers),
-                _ => {
-                    state.unlisted += 1;
-                    continue;
+        let listed = match asked {
+            Some(asked) => {
+                if !asked.is_finished() {
+                    progress.phase(index, SeedPhase::Waiting);
                 }
-            },
-            None => match block_in_place(|| std::fs::read(&seed.stored)) {
-                Ok(torrent) => (torrent, Vec::new()),
-                Err(_) => {
-                    state.unlisted += 1;
-                    continue;
-                }
-            },
+                progress
+                    .preparing(asked)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|listed| (listed.torrent_bytes.to_vec(), listed.seen_peers))
+            }
+            None => block_in_place(|| std::fs::read(&seed.stored))
+                .ok()
+                .map(|torrent| (torrent, Vec::new())),
         };
-        match start(session, seed, &torrent, peers).await? {
-            Some(handle) => {
+        let Some((torrent, peers)) = listed else {
+            progress.state.unlisted += 1;
+            progress.phase(index, SeedPhase::Unlisted);
+            continue;
+        };
+        progress.phase(index, SeedPhase::Checking);
+        let active = progress.observer.as_ref().map(|observer| observer.active);
+        let checked = progress
+            .preparing(check(session, seed, &torrent, peers, active))
+            .await?;
+        match checked {
+            Some(checked) => {
                 if from_peers {
                     block_in_place(|| keep_recorded(root, seed, &torrent));
                 }
-                handles.push(handle);
-                state.seeded += 1;
+                progress.handles.push((index, checked.handle));
+                if let (Some(observer), Some(files)) = (&mut progress.observer, checked.files) {
+                    observer.torrents[index].1 = files;
+                }
+                if upload_early {
+                    progress.activate(session).await?;
+                } else {
+                    progress.phase(index, SeedPhase::Ready);
+                }
             }
-            None => state.rejected += 1,
-        }
-    }
-    let started = Instant::now();
-    let stop = tokio::signal::ctrl_c();
-    tokio::pin!(stop);
-    loop {
-        state.peers = 0;
-        state.uploaded = 0;
-        for handle in &handles {
-            let stats = handle.stats();
-            state.uploaded += stats.uploaded_bytes;
-            if let Some(live) = &stats.live {
-                state.peers += live.snapshot.peer_stats.live;
+            None => {
+                progress.state.rejected += 1;
+                progress.phase(index, SeedPhase::Rejected);
             }
         }
-        on_status(state);
-        let over = limit.is_some_and(|limit| started.elapsed() >= limit);
-        if over || handles.is_empty() {
-            return Ok(state);
-        }
-        tokio::select! {
-            _ = &mut stop => return Ok(state),
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
-        }
     }
+    Ok(())
+}
+
+async fn upload(
+    session: &Arc<Session>,
+    limit: Option<Duration>,
+    progress: &mut Progress<'_, '_>,
+) -> Result<(), DownloadError> {
+    if progress.handles.is_empty() || limit == Some(Duration::ZERO) {
+        return Ok(());
+    }
+    // A stop received during the last check must win before the first upload.
+    tokio::task::yield_now().await;
+    let budget = async {
+        match limit {
+            Some(limit) => time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = budget => Ok(()),
+        result = async {
+            while progress.state.seeded < progress.handles.len() {
+                progress.activate(session).await?;
+            }
+            progress.preparing(std::future::pending()).await
+        } => result,
+    }
+}
+
+/// Ctrl-C and the aggregate tick cover preparation as well as uploading.
+async fn seed_in(
+    session: &Arc<Session>,
+    root: &Path,
+    seeds: &[Seed],
+    limit: Option<Duration>,
+    progress: &mut Progress<'_, '_>,
+    stop: impl Future,
+) -> Result<Seeding, DownloadError> {
+    let interrupted = tokio::select! {
+        biased;
+        _ = stop => true,
+        result = async {
+            prepare(session, root, seeds, limit.is_none(), progress).await?;
+            upload(session, limit, progress).await
+        } => {
+            result?;
+            false
+        }
+    };
+    progress.state.interrupted = interrupted;
+    if !interrupted || progress.state.seeded > 0 {
+        progress.publish();
+    }
+    Ok(progress.state)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::cell::Cell;
+    use std::future::pending;
+
     use librqbit::SessionOptions;
+    use tokio::sync::oneshot;
+
+    use super::*;
 
     use crate::torrent::fetch::fetch_in;
     use crate::torrent::keep::keep;
@@ -279,6 +572,34 @@ mod tests {
                 Transfer::new("pub/model", "rev", path, bytes as u64, None, root).unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn preparation_reports_aggregate_status_after_the_view_detaches() {
+        runtime().unwrap().block_on(async {
+            let active = Cell::new(true);
+            let (send, ready) = oneshot::channel();
+            let mut send = Some(send);
+            let mut status = |state: Seeding| {
+                if !active.get()
+                    && let Some(send) = send.take()
+                {
+                    send.send(state).unwrap();
+                }
+            };
+            let mut details = |_, _| assert!(active.replace(false));
+            let observer = Observer {
+                active: &|| active.get(),
+                show: &mut details,
+                torrents: Vec::new(),
+            };
+            let mut progress = Progress::new(&mut status, Some(observer));
+            progress.publish();
+            time::timeout(Duration::from_secs(2), progress.preparing(ready))
+                .await
+                .expect("aggregate status did not arrive after detaching")
+                .unwrap();
+        });
     }
 
     #[test]
@@ -320,9 +641,18 @@ mod tests {
             let state_folder = root.join("state");
             let refusing = session(&state_folder, local(true, true)).await.unwrap();
             let seeds = [seed_of(&bad, &bad_transfers)];
-            let state = seed_in(&refusing, &bad, &seeds, Some(Duration::ZERO), &mut |_| {})
-                .await
-                .unwrap();
+            let mut quiet = |_| {};
+            let mut progress = Progress::new(&mut quiet, None);
+            let state = seed_in(
+                &refusing,
+                &bad,
+                &seeds,
+                Some(Duration::ZERO),
+                &mut progress,
+                pending::<()>(),
+            )
+            .await
+            .unwrap();
             refusing.stop().await;
             assert_eq!(
                 (state.seeded(), state.rejected(), state.unlisted()),
@@ -331,13 +661,58 @@ mod tests {
 
             // The right files are seeded, with no peer asked for the list.
             let seeder = session(&state_folder, local(true, true)).await.unwrap();
-            let seeds = [seed_of(&good, &transfers)];
-            let state = seed_in(&seeder, &good, &seeds, Some(Duration::ZERO), &mut |_| {})
-                .await
-                .unwrap();
+            let mut wanted_files = transfers.clone();
+            wanted_files
+                .push(Transfer::new("pub/model", "rev", "unmatched.bin", 5, None, &good).unwrap());
+            // The same file can be recorded by more than one build.
+            wanted_files.push(transfers[1].clone());
+            let seeds = [
+                seed_of(&good, &wanted_files),
+                Seed::new(good.join("pub/unlisted.torrent"), None, &[]),
+            ];
+            let mut snapshots = Vec::new();
+            let (stop, stopped) = oneshot::channel();
+            let mut stop = Some(stop);
+            let mut show = |state: Seeding, torrents| {
+                if state.seeded() == 1
+                    && let Some(stop) = stop.take()
+                {
+                    stop.send(()).unwrap();
+                }
+                snapshots.push(torrents);
+            };
+            let observer = Observer {
+                active: &|| true,
+                show: &mut show,
+                torrents: Vec::new(),
+            };
+            let mut progress = Progress::new(&mut quiet, Some(observer));
+            let state = time::timeout(
+                Duration::from_secs(5),
+                seed_in(&seeder, &good, &seeds, None, &mut progress, stopped),
+            )
+            .await
+            .expect("seeding did not stop during preparation")
+            .unwrap();
             assert_eq!(
                 (state.seeded(), state.rejected(), state.unlisted()),
                 (1, 0, 0)
+            );
+            assert!(state.interrupted());
+            let checking = snapshots
+                .iter()
+                .find(|t| t[0].phase == SeedPhase::Checking)
+                .unwrap();
+            assert!(checking[0].files.is_empty());
+            let seeded = &snapshots.last().unwrap()[0];
+            assert_eq!(seeded.phase, SeedPhase::Seeding);
+            assert_eq!(
+                seeded
+                    .files
+                    .iter()
+                    .map(|file| (file.path.as_str(), file.bytes))
+                    .collect::<Vec<_>>(),
+                [("a.bin", 300_000), ("sub/b.bin", 200_000)]
             );
 
             // A download gets the file list and both files from this client.
@@ -368,16 +743,30 @@ mod tests {
             assert_eq!(std::fs::read(staging.join("a.bin")).unwrap(), a);
             assert_eq!(std::fs::read(staging.join("sub/b.bin")).unwrap(), b);
 
-            // The file list that the peer gave works as the torrent file.
+            // The returned torrent works as a local torrent file, but a zero
+            // budget checks the files without making them available to peers.
             keep(&good.join("pub/model.torrent"), &from_peer);
             let again = session(&state_folder, local(true, true)).await.unwrap();
-            let state = seed_in(&again, &good, &seeds, Some(Duration::ZERO), &mut |_| {})
-                .await
-                .unwrap();
+            let mut quiet = |_| {};
+            let mut progress = Progress::new(&mut quiet, None);
+            let state = seed_in(
+                &again,
+                &good,
+                &seeds[..1],
+                Some(Duration::ZERO),
+                &mut progress,
+                pending::<()>(),
+            )
+            .await
+            .unwrap();
+            let [(_, checked)] = progress.handles.as_slice() else {
+                panic!("the files did not pass the check");
+            };
+            assert!(checked.live().is_none());
             again.stop().await;
             assert_eq!(
                 (state.seeded(), state.rejected(), state.unlisted()),
-                (1, 0, 0)
+                (0, 0, 0)
             );
         });
 

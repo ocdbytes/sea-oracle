@@ -17,6 +17,7 @@ use systemd as native;
 
 use std::fmt;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -138,6 +139,48 @@ pub struct Status {
     pub manager: State,
     /// Optional HTTP readiness observation.
     pub health: Health,
+}
+
+/// An in-process revision of a saved definition, including its file identity.
+pub type JobRevision = [u8; 32];
+
+/// A job and its listener settings, without sensitive launch arguments.
+#[derive(Debug)]
+pub struct Observation {
+    /// The current state of the job's native supervisor.
+    pub status: Status,
+    /// The exact saved definition from which this observation was made.
+    pub revision: JobRevision,
+    /// The model identifier advertised to clients.
+    pub alias: String,
+    /// The address the model server is configured to bind.
+    pub bind: SocketAddrV4,
+    /// The optional tailnet origin accepted by the backend.
+    pub tailscale_url: Option<String>,
+    /// An optional unauthenticated check of a running loopback backend only.
+    pub local_probe: Option<LocalProbe>,
+}
+
+/// A readiness check constrained to a configured IPv4 loopback listener.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalProbe(u16);
+
+impl LocalProbe {
+    fn for_job(request: &Request, phase: Phase) -> Option<Self> {
+        (phase == Phase::Running
+            && !request.llama.lan
+            && request.host == Ipv4Addr::LOCALHOST
+            && request.port != 0)
+            .then_some(Self(request.port))
+    }
+
+    /// Check `/health`, without credentials, proxies or redirects.
+    pub fn check(self) -> Result<Health> {
+        probe_backend(
+            &format!("http://{}:{}/health", Ipv4Addr::LOCALHOST, self.0),
+            None,
+        )
+    }
 }
 
 /// An explicit operation on a previously defined job.
@@ -277,6 +320,26 @@ impl Jobs {
             .collect()
     }
 
+    /// Lists settings and OS states without making any HTTP requests.
+    pub fn observe(&self) -> Result<Vec<Observation>> {
+        self.registry
+            .list()?
+            .iter()
+            .map(|(name, record)| {
+                let status = self.status_of(name, record)?;
+                let request = &record.definition.request;
+                Ok(Observation {
+                    revision: record.revision(),
+                    local_probe: LocalProbe::for_job(request, status.manager.phase),
+                    status,
+                    alias: request.alias.clone(),
+                    bind: SocketAddrV4::new(request.host, request.port),
+                    tailscale_url: request.llama.tailscale_url.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Reads one job's current state and optionally checks HTTP readiness.
     pub fn status(&self, name: &str, health: bool, ca_cert: Option<&Path>) -> Result<Status> {
         let name = Name::parse(name)?;
@@ -296,11 +359,31 @@ impl Jobs {
 
     /// Carries out an OS lifecycle action under the job registry lock.
     pub fn operate(&self, name: &str, op: Operation) -> Result<()> {
+        self.operate_job(name, op, None)
+    }
+
+    /// Acts on a previously observed job only if its definition still matches.
+    pub fn operate_reviewed(&self, name: &str, revision: JobRevision, op: Operation) -> Result<()> {
+        self.operate_job(name, op, Some(revision))
+    }
+
+    fn operate_job(&self, name: &str, op: Operation, reviewed: Option<JobRevision>) -> Result<()> {
         let name = Name::parse(name)?;
-        // Refuse a missing definition before creating a registry or lock.
-        required(&self.registry, &name)?;
+        if reviewed.is_none() {
+            // Refuse a missing definition before creating a registry or lock.
+            required(&self.registry, &name)?;
+        }
         let _lock = self.registry.lock()?;
-        let record = required(&self.registry, &name)?;
+        let record = if let Some(revision) = reviewed {
+            self.registry
+                .read(&name)?
+                .filter(|record| record.revision() == revision)
+                .ok_or_else(|| {
+                    Error::message("Job definition changed; reopen Actions to review it")
+                })?
+        } else {
+            required(&self.registry, &name)?
+        };
         let label = self.registry.label(&name);
         let dir = self.registry.dir(&name);
         let service = service(
@@ -550,7 +633,7 @@ fn probe_health(request: &Request, ca_cert: Option<&Path>) -> Result<Health> {
         && private_wifi(request.host)
     {
         "https"
-    } else if !request.llama.lan && request.host == std::net::Ipv4Addr::LOCALHOST {
+    } else if !request.llama.lan && request.host == Ipv4Addr::LOCALHOST {
         "http"
     } else {
         return Err(Error::message(
@@ -560,14 +643,53 @@ fn probe_health(request: &Request, ca_cert: Option<&Path>) -> Result<Health> {
     if request.port == 0 {
         return Err(Error::message("Invalid saved port"));
     }
-    let url = format!("{scheme}://{}:{}/health", request.host, request.port);
+    probe_backend(
+        &format!("{scheme}://{}:{}/health", request.host, request.port),
+        ca_cert,
+    )
+}
+
+fn probe_backend(url: &str, ca_cert: Option<&Path>) -> Result<Health> {
     let curl = find_on_path("curl")
         .ok_or_else(|| Error::message("curl was not found on an absolute PATH entry"))?;
     Ok(
-        match crate::curl::health_status(&mut clean_command(&curl), &url, ca_cert) {
+        match crate::curl::health_status(&mut clean_command(&curl), url, ca_cert) {
             Some(200..=299) => Health::Ready,
             Some(_) => Health::NotReady,
             None => Health::Unreachable,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_probes_only_running_loopback_backends() {
+        let mut request = Request {
+            model: "/models/lab.gguf".into(),
+            engine: Some(Engine::LlamaCpp),
+            host: Ipv4Addr::LOCALHOST,
+            port: 8080,
+            alias: "lab".into(),
+            max_tokens: None,
+            llama: super::super::Llama {
+                tailscale_url: Some("https://lab.example.ts.net".into()),
+                ..Default::default()
+            },
+            mlx: Default::default(),
+        };
+        assert!(LocalProbe::for_job(&request, Phase::Stopped).is_none());
+        assert_eq!(
+            LocalProbe::for_job(&request, Phase::Running).unwrap().0,
+            8080
+        );
+
+        request.host = Ipv4Addr::new(192, 168, 10, 5);
+        request.llama.lan = true;
+        assert!(LocalProbe::for_job(&request, Phase::Running).is_none());
+        request.llama.lan = false;
+        assert!(LocalProbe::for_job(&request, Phase::Running).is_none());
+    }
 }

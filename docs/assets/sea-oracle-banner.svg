@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="100" viewBox="0 0 420 100" role="img" aria-labelledby="title">
+  <title id="title">sea-oracle</title>
+  <style>
+    .ink { color: black; }
+    @media (prefers-color-scheme: dark) { .ink { color: white; } }
+  </style>
+  <g class="ink" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="73" cy="32" r="5"/>
+    <path d="M73 37v32M64 45h18M57 55q5 13 16 14 11-1 16-14M54 59l3-5 5 3m22 0 5-3 3 5"/>
+  </g>
+  <text class="ink" x="111" y="64" fill="currentColor" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="44" font-weight="700">sea-oracle</text>
+</svg>

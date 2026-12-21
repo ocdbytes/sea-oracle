@@ -9,12 +9,12 @@ use oracle_core::fit::Fit;
 use crate::style::Style;
 
 /// Formats a count with its noun: `1 file`, `3 files`.
-pub(crate) fn plural(count: usize, noun: &str) -> String {
+pub fn plural(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
 /// Shortens `text` to `width` characters and marks the cut with `…`.
-pub(crate) fn clip(text: &str, width: usize) -> String {
+pub fn clip(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_owned();
     }
@@ -28,7 +28,7 @@ pub(crate) fn clip(text: &str, width: usize) -> String {
 /// Shortens `text` to `width` characters by cutting out its middle, and
 /// marks the cut with `…`. The start, such as a label, and the end, such as
 /// the folder at the end of a path, stay.
-pub(crate) fn clip_middle(text: &str, width: usize) -> String {
+pub fn clip_middle(text: &str, width: usize) -> String {
     let count = text.chars().count();
     if count <= width {
         return text.to_owned();
@@ -44,12 +44,12 @@ pub(crate) fn clip_middle(text: &str, width: usize) -> String {
 }
 
 /// Formats a number of bytes as GiB with one decimal.
-pub(crate) fn gib(bytes: u64) -> String {
+pub fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", Gib::from_bytes(bytes as f64))
 }
 
 /// Formats the size of one file in the unit that suits it: KiB, MiB or GiB.
-pub(crate) fn file_size(bytes: u64) -> String {
+pub fn file_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let size = bytes as f64;
     if size < KIB * KIB {
@@ -62,13 +62,13 @@ pub(crate) fn file_size(bytes: u64) -> String {
 }
 
 /// Returns the causes of `error`, the nearest first.
-pub(crate) fn causes<'a>(error: &'a dyn Error) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
+pub fn causes<'a>(error: &'a dyn Error) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
     std::iter::successors(error.source(), |&cause| cause.source())
 }
 
 /// Returns the text of `error` followed by the text of each of its causes,
 /// separated by `: `.
-pub(crate) fn with_causes(error: &dyn Error) -> String {
+pub fn with_causes(error: &dyn Error) -> String {
     let mut text = error.to_string();
     for cause in causes(error) {
         text.push_str(&format!(": {cause}"));
@@ -77,7 +77,7 @@ pub(crate) fn with_causes(error: &dyn Error) -> String {
 }
 
 /// Returns the colour of `fit`, which every command uses for it.
-pub(crate) fn fit_style(fit: Fit) -> Style {
+pub fn fit_style(fit: Fit) -> Style {
     match fit {
         Fit::Native => Style::GREEN,
         Fit::TableOnDisk => Style::CYAN,
@@ -90,7 +90,7 @@ pub(crate) fn fit_style(fit: Fit) -> Style {
 /// Returns how a build runs on the device of the saved list: the colour,
 /// the short text of the list and the text that follows `Runs` in the
 /// details. `None` is a build that the list does not hold.
-pub(crate) fn fit_status(fit: Option<Fit>) -> (Style, &'static str, &'static str) {
+pub fn fit_status(fit: Option<Fit>) -> (Style, &'static str, &'static str) {
     let not_listed = (Style::DIM, "does not run", "not on the device of this list");
     let Some(fit) = fit else {
         return not_listed;
