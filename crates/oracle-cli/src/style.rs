@@ -10,6 +10,7 @@
 
 use std::fmt::Display;
 use std::io::IsTerminal;
+use std::sync::OnceLock;
 
 use clap::ColorChoice;
 
@@ -38,50 +39,55 @@ impl Style {
     pub(crate) const SELECTED: Self = Self("1;7");
 }
 
-/// Applies styles to text, or leaves the text plain when styling is off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Painter {
-    enabled: bool,
+/// Whether standard output is styled. Text is plain until [`init`] sets it.
+static STYLED: OnceLock<bool> = OnceLock::new();
+
+/// Sets whether standard output is styled, with the colour rules of `choice`.
+/// `main` calls it once, before a command prints.
+pub(crate) fn init(choice: ColorChoice) {
+    let _ = STYLED.set(enabled(choice, std::io::stdout().is_terminal()));
 }
 
-impl Painter {
-    /// Returns the painter for standard output, with the colour rules of
-    /// `choice`.
-    pub(crate) fn stdout(choice: ColorChoice) -> Self {
-        let terminal = std::io::stdout().is_terminal();
-        Self::resolve(choice, terminal, |name| std::env::var(name).ok())
-    }
+/// Returns `text` in `style`, or as it is when colours are off.
+pub(crate) fn paint(style: Style, text: impl Display) -> String {
+    wrap(STYLED.get().copied().unwrap_or(false), style, text)
+}
 
-    /// Returns the painter for standard error, with the colour rules of
-    /// `choice`.
-    pub(crate) fn stderr(choice: ColorChoice) -> Self {
-        let terminal = std::io::stderr().is_terminal();
-        Self::resolve(choice, terminal, |name| std::env::var(name).ok())
-    }
+/// Returns `text` in `style` for standard error, with the colour rules of
+/// `choice`.
+pub(crate) fn paint_stderr(choice: ColorChoice, style: Style, text: impl Display) -> String {
+    wrap(
+        enabled(choice, std::io::stderr().is_terminal()),
+        style,
+        text,
+    )
+}
 
-    /// Decides whether styling is on.
-    ///
-    /// `terminal` says whether the output stream is a terminal. `env` returns
-    /// the value of an environment variable.
-    fn resolve(choice: ColorChoice, terminal: bool, env: impl Fn(&str) -> Option<String>) -> Self {
-        let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
-        let enabled = match choice {
-            ColorChoice::Always => true,
-            ColorChoice::Never => false,
-            ColorChoice::Auto => {
-                terminal && !set("NO_COLOR") && env("TERM").as_deref() != Some("dumb")
-            }
-        };
-        Self { enabled }
-    }
+/// Returns whether a stream is styled under `choice`. `terminal` says
+/// whether the stream is a terminal.
+fn enabled(choice: ColorChoice, terminal: bool) -> bool {
+    resolve(choice, terminal, |name| std::env::var(name).ok())
+}
 
-    /// Returns `text` in `style`, or as it is when colours are off.
-    pub(crate) fn paint(self, style: Style, text: impl Display) -> String {
-        if self.enabled {
-            format!("\x1b[{}m{text}\x1b[0m", style.0)
-        } else {
-            text.to_string()
-        }
+/// Decides whether styling is on.
+///
+/// `terminal` says whether the output stream is a terminal. `env` returns
+/// the value of an environment variable.
+fn resolve(choice: ColorChoice, terminal: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => terminal && !set("NO_COLOR") && env("TERM").as_deref() != Some("dumb"),
+    }
+}
+
+/// Returns `text` in `style` when `styled`, and as it is otherwise.
+fn wrap(styled: bool, style: Style, text: impl Display) -> String {
+    if styled {
+        format!("\x1b[{}m{text}\x1b[0m", style.0)
+    } else {
+        text.to_string()
     }
 }
 
@@ -93,8 +99,8 @@ mod tests {
     #[test]
     fn auto_styles_only_a_terminal() {
         let term = env(&[("TERM", "xterm-256color")]);
-        assert!(Painter::resolve(ColorChoice::Auto, true, &term).enabled);
-        assert!(!Painter::resolve(ColorChoice::Auto, false, &term).enabled);
+        assert!(resolve(ColorChoice::Auto, true, &term));
+        assert!(!resolve(ColorChoice::Auto, false, &term));
     }
 
     #[test]
@@ -102,24 +108,28 @@ mod tests {
         let no_color = env(&[("TERM", "xterm"), ("NO_COLOR", "1")]);
         let empty = env(&[("TERM", "xterm"), ("NO_COLOR", "")]);
         let dumb = env(&[("TERM", "dumb")]);
-        assert!(!Painter::resolve(ColorChoice::Auto, true, no_color).enabled);
-        assert!(Painter::resolve(ColorChoice::Auto, true, empty).enabled);
-        assert!(!Painter::resolve(ColorChoice::Auto, true, dumb).enabled);
+        assert!(!resolve(ColorChoice::Auto, true, no_color));
+        assert!(resolve(ColorChoice::Auto, true, empty));
+        assert!(!resolve(ColorChoice::Auto, true, dumb));
     }
 
     #[test]
     fn an_explicit_choice_overrides_the_rules() {
         let no_color = env(&[("NO_COLOR", "1")]);
         let term = env(&[("TERM", "xterm")]);
-        assert!(Painter::resolve(ColorChoice::Always, false, no_color).enabled);
-        assert!(!Painter::resolve(ColorChoice::Never, true, term).enabled);
+        assert!(resolve(ColorChoice::Always, false, no_color));
+        assert!(!resolve(ColorChoice::Never, true, term));
     }
 
     #[test]
-    fn paint_wraps_the_text_only_when_enabled() {
-        let on = Painter { enabled: true };
-        let off = Painter { enabled: false };
-        assert_eq!(on.paint(Style::GREEN, "ok"), "\x1b[1;32mok\x1b[0m");
-        assert_eq!(off.paint(Style::GREEN, "ok"), "ok");
+    fn text_is_wrapped_only_when_styled() {
+        assert_eq!(wrap(true, Style::GREEN, "ok"), "\x1b[1;32mok\x1b[0m");
+        assert_eq!(wrap(false, Style::GREEN, "ok"), "ok");
+    }
+
+    #[test]
+    fn text_is_plain_until_the_style_is_set() {
+        // No test calls `init`, so the tests of the commands compare plain text.
+        assert_eq!(paint(Style::GREEN, "ok"), "ok");
     }
 }

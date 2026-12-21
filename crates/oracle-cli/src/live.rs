@@ -32,7 +32,7 @@ use crossterm::style::Print;
 use crossterm::terminal::{self, Clear, ClearType};
 
 use crate::format::{clip, clip_middle};
-use crate::style::{Painter, Style};
+use crate::style::{Style, paint};
 use crate::terminal::{enter_full_screen, restore_terminal};
 
 /// The logo: an anchor, as the README shows it.
@@ -79,7 +79,6 @@ const GRACE: Duration = Duration::from_secs(10);
 /// What the screen shows.
 #[derive(Debug)]
 struct Screen {
-    paint: Painter,
     /// The name of the command.
     title: String,
     /// Lines that do not change, such as the download location.
@@ -129,7 +128,7 @@ impl Drop for Live {
 /// Returns `None`, and opens nothing, when the output or the input is not a
 /// terminal, the terminal is a dumb one, or the window is smaller than 50
 /// columns and 14 rows. The command then prints its lines as usual.
-pub(crate) fn start(title: &str, info: Vec<String>, hint: &str, paint: Painter) -> Option<Live> {
+pub(crate) fn start(title: &str, info: Vec<String>, hint: &str) -> Option<Live> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return None;
     }
@@ -142,7 +141,6 @@ pub(crate) fn start(title: &str, info: Vec<String>, hint: &str, paint: Painter) 
     }
     enter_full_screen().ok()?;
     let mut opened = Screen {
-        paint,
         title: title.to_owned(),
         info,
         hint: hint.to_owned(),
@@ -284,7 +282,7 @@ fn detach() {
         return;
     };
     let text = "Left the screen. The command goes on, and Ctrl-C stops it.";
-    let text = screen.paint.paint(Style::DIM, text);
+    let text = paint(Style::DIM, text);
     screen.leave();
     let mut out = io::stdout();
     let _ = writeln!(out, "{text}");
@@ -365,13 +363,12 @@ impl Screen {
     /// Returns the lines beside the logo: the title, the lines that do not
     /// change, the stage and the progress, each at most `width` columns.
     fn summary(&self, width: usize) -> Vec<String> {
-        let paint = self.paint;
-        let mut lines = vec![paint.paint(Style::BOLD, clip(&self.title, width))];
+        let mut lines = vec![paint(Style::BOLD, clip(&self.title, width))];
         // An info line ends with a path: its end is the part that names it.
         lines.extend(
             self.info
                 .iter()
-                .map(|line| paint.paint(Style::DIM, clip_middle(line, width))),
+                .map(|line| paint(Style::DIM, clip_middle(line, width))),
         );
         if !self.stage.is_empty() {
             lines.push(String::new());
@@ -379,14 +376,14 @@ impl Screen {
         for (number, line) in self.stage.iter().enumerate() {
             let text = clip(line, width);
             lines.push(if number == 0 {
-                paint.paint(Style::BOLD, text)
+                paint(Style::BOLD, text)
             } else {
                 text
             });
         }
         if let Some((done, total, text)) = &self.progress {
             lines.push(String::new());
-            lines.push(bar(*done, *total, width, paint));
+            lines.push(bar(*done, *total, width));
             lines.push(clip(text, width));
         }
         lines
@@ -398,7 +395,6 @@ impl Screen {
     /// that is too small for the logo has the summary alone. Under a rule
     /// are the last lines of the command, and the keys are on the last row.
     fn frame(&self, columns: usize, rows: usize) -> Vec<String> {
-        let paint = self.paint;
         // One column is free on each side.
         let inner = columns.saturating_sub(2);
         let with_logo = columns >= LOGO_COLUMNS && rows >= LOGO.len() + LOWER_ROWS;
@@ -407,7 +403,7 @@ impl Screen {
             LOGO.iter()
                 .enumerate()
                 .map(|(row, art)| {
-                    let art = paint.paint(Style::CYAN, format!("{art:<LOGO_WIDTH$}"));
+                    let art = paint(Style::CYAN, format!("{art:<LOGO_WIDTH$}"));
                     // The summary starts one row under the top of the logo.
                     let text = row.checked_sub(1).and_then(|row| summary.get(row));
                     format!(" {art}{:GAP$}{}", "", text.map_or("", String::as_str))
@@ -419,7 +415,7 @@ impl Screen {
                 .map(|line| format!(" {line}"))
                 .collect()
         };
-        let rule = format!(" {}", paint.paint(Style::DIM, "─".repeat(inner)));
+        let rule = format!(" {}", paint(Style::DIM, "─".repeat(inner)));
         // The rows of the log: what is left between the two rules.
         let log = rows.saturating_sub(frame.len() + 3);
         if log > 0 {
@@ -439,10 +435,10 @@ impl Screen {
         let rest = clip(rest.trim_end(), inner.saturating_sub(11));
         let keys = format!(
             " {} {}   {} {}",
-            paint.paint(Style::BOLD, "q"),
-            paint.paint(Style::DIM, "stop"),
-            paint.paint(Style::BOLD, "d"),
-            paint.paint(Style::DIM, rest)
+            paint(Style::BOLD, "q"),
+            paint(Style::DIM, "stop"),
+            paint(Style::BOLD, "d"),
+            paint(Style::DIM, rest)
         );
         frame.push(keys);
         frame
@@ -451,14 +447,14 @@ impl Screen {
 
 /// Returns the progress bar for `done` of `total` bytes, with the percent
 /// after it, in at most `width` columns.
-fn bar(done: u64, total: u64, width: usize, paint: Painter) -> String {
+fn bar(done: u64, total: u64, width: usize) -> String {
     let done = done.min(total);
     let percent = (done * 100).checked_div(total).unwrap_or(100);
     // Six columns are for the percent.
     let cells = width.saturating_sub(6).min(BAR);
     let filled = (done as f64 / total.max(1) as f64 * cells as f64).round() as usize;
-    let mut text = paint.paint(Style::CYAN, "█".repeat(filled));
-    text.push_str(&paint.paint(Style::DIM, "░".repeat(cells - filled)));
+    let mut text = paint(Style::CYAN, "█".repeat(filled));
+    text.push_str(&paint(Style::DIM, "░".repeat(cells - filled)));
     text.push_str(&format!("  {percent}%"));
     text
 }
@@ -508,11 +504,9 @@ fn clip_styled(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::plain;
 
     fn screen() -> Screen {
         Screen {
-            paint: plain(),
             title: "sea-oracle download".to_owned(),
             info: vec!["Location  ~/.sea-oracle/models".to_owned()],
             hint: "Run the same command again to continue.".to_owned(),
@@ -577,14 +571,14 @@ mod tests {
 
     #[test]
     fn the_bar_is_filled_by_the_part_that_is_done() {
-        assert_eq!(bar(0, 10, 16, plain()), "░░░░░░░░░░  0%");
-        assert_eq!(bar(5, 10, 16, plain()), "█████░░░░░  50%");
-        assert_eq!(bar(10, 10, 16, plain()), "██████████  100%");
+        assert_eq!(bar(0, 10, 16), "░░░░░░░░░░  0%");
+        assert_eq!(bar(5, 10, 16), "█████░░░░░  50%");
+        assert_eq!(bar(10, 10, 16), "██████████  100%");
         // More bytes than the total, and no bytes to fetch at all.
-        assert_eq!(bar(30, 10, 16, plain()), "██████████  100%");
-        assert_eq!(bar(0, 0, 16, plain()), "░░░░░░░░░░  100%");
+        assert_eq!(bar(30, 10, 16), "██████████  100%");
+        assert_eq!(bar(0, 0, 16), "░░░░░░░░░░  100%");
         // The bar has 40 cells at most.
-        assert_eq!(bar(1, 1, 200, plain()).chars().count(), 40 + 6);
+        assert_eq!(bar(1, 1, 200).chars().count(), 40 + 6);
     }
 
     #[test]

@@ -5,25 +5,20 @@ This folder is the user guide. Each command has one page.
 | Page | Content |
 |---|---|
 | [Install](install.md) | The requirements, the install command and how to remove the program |
-| [`analyse`](analyse.md) | Which builds this machine runs, and how. Start here. |
+| [`analyse`](analyse.md) | An optional hardware report and custom memory settings |
 | [`download`](download.md) | The selection screen, the options, attached disks, torrent mirrors, gated repos and the token |
-| [`verify`](verify.md) | Check the downloaded files again |
+| [`verify`](verify.md) | Check downloaded files and optionally repair failures |
 | [`update`](update.md) | Fetch the files that changed on Hugging Face |
 | [`seed`](seed.md) | Upload downloaded builds to other peers by BitTorrent |
 | [Files on your machine](files.md) | What `sea-oracle` writes, and where |
 | [Development](development.md) | The project layout, the checks and the workflows |
 
-## The order of the commands
+## Getting started
 
-```text
-analyse    finds the builds that this machine runs and saves the list
-   |
-download   fetches the builds you choose and records every file
-   |
-verify     checks the files against the record, at any later time
-update     fetches the files that changed on Hugging Face, after you confirm
-seed       uploads the downloaded builds to other peers by BitTorrent
-```
+Run `sea-oracle download` to choose a build for this machine. Use `analyse`
+when you want a full report or need to set custom memory limits. After
+downloading, use `verify` to check or repair files, `update` to fetch upstream
+changes, or `seed` to share by BitTorrent.
 
 ## Options of every command
 

@@ -3,23 +3,25 @@
 //! The screen has four parts:
 //!
 //! - The header shows the device of the saved list, the download location
-//!   with its free space, the size of the selection and the use case.
+//!   with its free space, the size of the selection and the filters.
 //! - The list shows the builds in three groups: the essential models that
 //!   run, the other models that run, and the models that do not run. The
-//!   presets select in the first group, the first two, or all three, one
-//!   build of each model.
+//!   presets select shown builds in the first group, the first two, or all
+//!   three, one build of each model.
 //! - The details describe the build under the cursor: its file, how it
 //!   runs, the model, and what the catalogue records about its publisher.
 //!   The likes are followed by their source: a fetch from Hugging Face with
 //!   its age, or the list that is built into the program.
 //! - The last two lines name the keys.
 //!
-//! [`State`] holds what the screen shows and changes only through
-//! [`State::apply`]. [`State::render`] turns it into lines of text. Neither
-//! touches the terminal, so both are tested without one. [`run`] connects
-//! them to the terminal.
+//! [`State`] holds what the screen shows. [`State::apply`] handles keys and
+//! [`State::render`] turns the state into lines of text. Neither touches the
+//! terminal; [`run`] connects them to it.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
+use std::task::Poll;
+use std::time::Duration;
 
 use crossterm::cursor::MoveTo;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -28,14 +30,16 @@ use crossterm::style::Print;
 use crossterm::terminal::{self, Clear, ClearType};
 use oracle_core::Gib;
 use oracle_core::catalogue::Credibility;
+use oracle_core::fit::Fit;
+use oracle_core::popularity::{Popularity, Refresh};
 use oracle_core::select::{self, Candidate, Preset, UseCase};
 
 use crate::format::{clip, fit_status, plural};
-use crate::style::{Painter, Style};
+use crate::style::{Style, paint};
 use crate::terminal::{enter_full_screen, restore_terminal};
 
-/// The lines above the list: title, location, selection, use case, a rule
-/// and the column heading.
+/// The lines above the list: title, location, selection, use case and fit,
+/// search, and the column heading.
 const HEADER_LINES: usize = 6;
 /// The lines below the list: the title of the details, four lines of
 /// details, a rule and two lines of key help.
@@ -57,6 +61,8 @@ const SIZE_WIDTH: usize = 10;
 const STATUS_WIDTH: usize = 17;
 /// The width of the label of a line of details, as in ` File   `.
 const DETAIL_INDENT: usize = 8;
+/// How often the screen checks for popularity while a refresh is pending.
+const POPULARITY_POLL: Duration = Duration::from_millis(150);
 
 /// A group of the list. The groups are the sets that the presets select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,21 +119,23 @@ pub(crate) enum Action {
     Last,
     /// Select or deselect the build under the cursor.
     Toggle,
-    /// Replace the selection with a preset.
+    /// Replace the selection among the shown builds with a preset.
     Select(Preset),
-    /// Deselect every build.
+    /// Deselect every build, including hidden builds.
     Clear,
     NextUseCase,
+    ToggleFit,
     EditLocation,
-    /// Add a character to the location that is being edited.
+    EditSearch,
+    /// Add a character to the active editor.
     Insert(char),
-    /// Remove the last character of the location that is being edited.
+    /// Remove the last character in the active editor.
     Delete,
-    /// Accept: the edited location, or the selection for download.
+    /// Accept the edit, or review the selection.
     Accept,
-    /// Cancel: the edit of the location, or the whole screen.
+    /// Cancel the edit, or leave the screen.
     Cancel,
-    /// Stop the command: Ctrl-C, in the list and in the editor.
+    /// Stop the command: Ctrl-C, in the list and in either editor.
     Interrupt,
 }
 
@@ -136,12 +144,22 @@ pub(crate) enum Action {
 pub(crate) enum Flow {
     /// Stay on the screen.
     Continue,
-    /// Leave the screen and download the selection.
+    /// Leave the screen to review the selection.
     Download,
     /// Leave the screen without a download.
     Quit,
     /// Leave the screen and stop the command.
     Interrupt,
+}
+
+#[derive(Clone, Debug)]
+enum Edit {
+    Location(String),
+    Search {
+        text: String,
+        cursor: usize,
+        offset: usize,
+    },
 }
 
 /// What the selection screen shows: the builds, the selection, the cursor
@@ -151,43 +169,43 @@ pub(crate) struct State<'a> {
     candidates: Vec<Candidate<'a>>,
     selected: Vec<bool>,
     usecase: UseCase,
+    native_only: bool,
+    query: String,
+    /// The indices of the shown candidates, ordered by group.
+    visible: Vec<usize>,
     /// The position of the cursor among the visible builds.
     cursor: usize,
     /// The position of the first row of the list that is drawn.
     offset: usize,
     machine: String,
     location: String,
-    /// The text of the location while the user edits it.
-    edit: Option<String>,
+    edit: Option<Edit>,
     free: Option<Gib>,
     /// Why the location cannot take the selection, after Enter found it.
     problem: Option<String>,
-    /// How long ago the likes of the live models were fetched, such as
-    /// `12 min ago`.
-    fetched: Option<String>,
+    popularity: Option<Popularity>,
 }
 
 impl<'a> State<'a> {
-    /// Creates the screen for `candidates`, with the builds of `preset`
-    /// selected.
+    /// Creates the screen for `candidates` with no builds selected.
     ///
     /// `machine` describes the machine the list was made for. `location` is
-    /// the download location as the user sees it. `fetched` says how long
-    /// ago the likes were fetched from Hugging Face, such as `12 min ago`,
-    /// and is `None` when no model has live numbers.
+    /// the download location as the user sees it. `popularity` holds any
+    /// available likes and download counts from Hugging Face.
     pub(crate) fn new(
         candidates: Vec<Candidate<'a>>,
-        preset: Preset,
         usecase: UseCase,
         machine: &str,
         location: &str,
-        fetched: Option<&str>,
+        popularity: Option<Popularity>,
     ) -> Self {
-        let selected = select::preselect(&candidates, preset, usecase);
-        Self {
+        let mut state = Self {
+            selected: vec![false; candidates.len()],
             candidates,
-            selected,
             usecase,
+            native_only: false,
+            query: String::new(),
+            visible: Vec::new(),
             cursor: 0,
             offset: 0,
             machine: machine.to_owned(),
@@ -195,8 +213,10 @@ impl<'a> State<'a> {
             edit: None,
             free: None,
             problem: None,
-            fetched: fetched.map(str::to_owned),
-        }
+            popularity,
+        };
+        state.filter();
+        state
     }
 
     /// Returns the download location as the user typed it.
@@ -215,7 +235,7 @@ impl<'a> State<'a> {
         self.problem = Some(problem);
     }
 
-    /// Returns true while the user edits the download location.
+    /// Returns true while the user edits the location or the search.
     pub(crate) fn is_editing(&self) -> bool {
         self.edit.is_some()
     }
@@ -226,25 +246,59 @@ impl<'a> State<'a> {
     }
 
     /// Returns the candidates, in the order of [`Self::selected`].
-    #[cfg(test)]
     pub(crate) fn candidates(&self) -> &[Candidate<'a>] {
         &self.candidates
     }
 
-    /// Returns the positions of the candidates of the current use case,
-    /// group by group. The order inside a group is that of the saved list.
-    fn visible(&self) -> Vec<usize> {
-        let mut visible: Vec<usize> = (0..self.candidates.len())
-            .filter(|&i| self.usecase.includes(self.candidates[i].model().category()))
-            .collect();
-        visible.sort_by_key(|&i| Group::of(&self.candidates[i]));
-        visible
+    /// Refreshes the shown builds without changing the selection.
+    fn filter(&mut self) {
+        let query = match &self.edit {
+            Some(Edit::Search { text, .. }) => text,
+            _ => &self.query,
+        }
+        .trim()
+        .to_lowercase();
+        self.visible.clear();
+        self.visible.extend(
+            self.candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| {
+                    self.usecase.includes(candidate.model().category())
+                        && (!self.native_only || candidate.fit() == Some(Fit::Native))
+                        && (query.is_empty() || matches_query(candidate, &query))
+                })
+                .map(|(i, _)| i),
+        );
+        self.visible
+            .sort_by_key(|&i| Group::of(&self.candidates[i]));
+    }
+
+    fn reset_filter(&mut self) {
+        self.cursor = 0;
+        self.offset = 0;
+        self.filter();
+    }
+
+    /// Selects the first shown build of each eligible model, in saved-list
+    /// order within a group. A preset never changes a hidden selection.
+    fn select_shown(&mut self, preset: Preset) {
+        let mut picked = HashSet::new();
+        for &i in &self.visible {
+            let candidate = &self.candidates[i];
+            let eligible = match preset {
+                Preset::Essential => Group::of(candidate) == Group::Essential,
+                Preset::Supported => candidate.is_supported(),
+                Preset::All => true,
+            };
+            self.selected[i] = eligible && picked.insert(candidate.model().id());
+        }
     }
 
     /// Returns the rows of the list: each visible build, and a heading
     /// before the first build of each group.
     fn rows(&self) -> Vec<Row> {
-        let visible = self.visible();
+        let visible = &self.visible;
         let group = |i: usize| Group::of(&self.candidates[i]);
         let mut rows = Vec::with_capacity(visible.len() + 3);
         for (position, &i) in visible.iter().enumerate() {
@@ -273,7 +327,7 @@ impl<'a> State<'a> {
     /// Applies `action`. `page` is the number of builds the list shows.
     pub(crate) fn apply(&mut self, action: Action, page: usize) -> Flow {
         self.problem = None;
-        if let Some(text) = &mut self.edit {
+        if let Some(Edit::Location(text)) = &mut self.edit {
             match action {
                 Action::Insert(c) => text.push(c),
                 Action::Delete => {
@@ -293,8 +347,40 @@ impl<'a> State<'a> {
             return Flow::Continue;
         }
 
-        let visible = self.visible();
-        let last = visible.len().saturating_sub(1);
+        if let Some(Edit::Search {
+            text,
+            cursor,
+            offset,
+        }) = &mut self.edit
+        {
+            match action {
+                Action::Insert(c) => {
+                    text.push(c);
+                    self.reset_filter();
+                }
+                Action::Delete => {
+                    if text.pop().is_some() {
+                        self.reset_filter();
+                    }
+                }
+                Action::Accept => {
+                    self.query = std::mem::take(text);
+                    self.edit = None;
+                }
+                Action::Cancel => {
+                    self.cursor = *cursor;
+                    self.offset = *offset;
+                    self.edit = None;
+                    self.filter();
+                }
+                Action::Interrupt => return Flow::Interrupt,
+                _ => {}
+            }
+            self.scroll(page);
+            return Flow::Continue;
+        }
+
+        let last = self.visible.len().saturating_sub(1);
         match action {
             Action::Up => self.cursor = self.cursor.saturating_sub(1),
             Action::Down => self.cursor = (self.cursor + 1).min(last),
@@ -303,28 +389,37 @@ impl<'a> State<'a> {
             Action::First => self.cursor = 0,
             Action::Last => self.cursor = last,
             Action::Toggle => {
-                if let Some(&i) = visible.get(self.cursor) {
+                if let Some(&i) = self.visible.get(self.cursor) {
                     self.selected[i] = !self.selected[i];
                 }
             }
-            Action::Select(preset) => {
-                self.selected = select::preselect(&self.candidates, preset, self.usecase);
-            }
+            Action::Select(preset) => self.select_shown(preset),
             Action::Clear => self.selected.fill(false),
             Action::NextUseCase => {
                 let position = UseCase::ALL.iter().position(|u| *u == self.usecase);
                 self.usecase = UseCase::ALL[(position.unwrap_or(0) + 1) % UseCase::ALL.len()];
-                // A build that is no longer listed must not be downloaded.
+                // A build outside the new use case must not be downloaded.
                 for i in 0..self.candidates.len() {
                     if !self.usecase.includes(self.candidates[i].model().category()) {
                         self.selected[i] = false;
                     }
                 }
-                self.cursor = 0;
+                self.reset_filter();
             }
-            Action::EditLocation => self.edit = Some(self.location.clone()),
+            Action::ToggleFit => {
+                self.native_only = !self.native_only;
+                self.reset_filter();
+            }
+            Action::EditLocation => self.edit = Some(Edit::Location(self.location.clone())),
+            Action::EditSearch => {
+                self.edit = Some(Edit::Search {
+                    text: self.query.clone(),
+                    cursor: self.cursor,
+                    offset: self.offset,
+                });
+            }
             Action::Accept => {
-                if self.selection().0 > 0 {
+                if self.selected.contains(&true) {
                     return Flow::Download;
                 }
             }
@@ -344,7 +439,7 @@ impl<'a> State<'a> {
         let page = page.max(1);
         let rows = self.rows();
         let line = self
-            .visible()
+            .visible
             .get(self.cursor)
             .and_then(|&i| rows.iter().position(|row| *row == Row::Build(i)));
         let Some(line) = line else {
@@ -373,7 +468,7 @@ impl<'a> State<'a> {
     }
 
     /// Draws the screen as lines for a window of `width` by `height`.
-    pub(crate) fn render(&self, width: usize, height: usize, paint: Painter) -> Vec<String> {
+    pub(crate) fn render(&self, width: usize, height: usize) -> Vec<String> {
         if !fits(width, height) {
             let leave = if self.is_editing() {
                 "Press Esc, then q to leave."
@@ -385,26 +480,26 @@ impl<'a> State<'a> {
                 format!("It needs {MIN_WIDTH} columns and {MIN_HEIGHT} rows. {leave}"),
             ];
         }
-        let label = |text: &str| paint.paint(Style::DIM, format!(" {text:<9} "));
-        let rule = || paint.paint(Style::DIM, format!(" {}", "─".repeat(width - 2)));
+        let label = |text: &str| paint(Style::DIM, format!(" {text:<9} "));
+        let rule = || paint(Style::DIM, format!(" {}", "─".repeat(width - 2)));
         let (count, size) = self.selection();
         let mut lines = vec![format!(
             " {}{}",
-            paint.paint(Style::BOLD, "sea-oracle download"),
-            paint.paint(
+            paint(Style::BOLD, "sea-oracle download"),
+            paint(
                 Style::DIM,
                 format!("  for {}", clip(&self.machine, width - 26))
             )
         )];
 
         lines.push(match &self.edit {
-            Some(text) => format!(
+            Some(Edit::Location(text)) => format!(
                 "{}{}{}",
                 label("Location"),
-                paint.paint(Style::YELLOW, format!("{}_", clip_left(text, width - 44))),
-                paint.paint(Style::DIM, "  Enter accepts, Esc cancels")
+                paint(Style::YELLOW, format!("{}_", clip_left(text, width - 44))),
+                paint(Style::DIM, "  Enter accepts, Esc cancels")
             ),
-            None => {
+            _ => {
                 let free = self
                     .free
                     .map_or_else(String::new, |free| format!("  {free:.1} GiB free"));
@@ -412,23 +507,28 @@ impl<'a> State<'a> {
                     "{}{}{}",
                     label("Location"),
                     clip_left(&self.location, width - 32),
-                    paint.paint(Style::DIM, free)
+                    paint(Style::DIM, free)
                 )
             }
         });
 
-        let selected = format!("{}, {size:.1} GiB", plural(count, "build"));
+        let shown = self.visible.iter().filter(|&&i| self.selected[i]).count();
+        let hidden = if shown < count {
+            format!(" ({} hidden)", count - shown)
+        } else {
+            String::new()
+        };
+        let selected = format!("{}, {size:.1} GiB{hidden}", plural(count, "build"));
         // The label takes 11 columns, and two spaces follow the selection.
         let room = width.saturating_sub(selected.chars().count() + 13);
-        let mut selection = format!(
-            "{}{}",
-            label("Selected"),
-            paint.paint(Style::BOLD, selected)
-        );
+        let mut selection = format!("{}{}", label("Selected"), paint(Style::BOLD, selected));
         if let Some(problem) = &self.problem {
-            selection.push_str(&paint.paint(Style::RED, format!("  {}", clip(problem, room))));
+            selection.push_str(&paint(Style::RED, format!("  {}", clip(problem, room))));
         } else if self.free.is_some_and(|free| size > free) {
-            selection.push_str(&paint.paint(Style::RED, "  more than the free space"));
+            selection.push_str(&paint(
+                Style::RED,
+                format!("  {}", clip("more than the free space", room)),
+            ));
         }
         lines.push(selection);
 
@@ -436,14 +536,27 @@ impl<'a> State<'a> {
             .iter()
             .map(|usecase| {
                 if *usecase == self.usecase {
-                    paint.paint(Style::CYAN, format!("[{}]", usecase.name()))
+                    paint(Style::CYAN, format!("[{}]", usecase.name()))
                 } else {
-                    paint.paint(Style::DIM, format!(" {} ", usecase.name()))
+                    paint(Style::DIM, format!(" {} ", usecase.name()))
                 }
             })
             .collect();
-        lines.push(format!("{}{}", label("Use case"), usecases.join(" ")));
-        lines.push(rule());
+        let fit = if self.native_only { "on" } else { "off" };
+        lines.push(format!(
+            "{}{} {}",
+            label("Use case"),
+            usecases.join(" "),
+            keys(&[("f", &format!("fits in memory: {fit}"))])
+        ));
+        let search = match &self.edit {
+            Some(Edit::Search { text, .. }) => {
+                paint(Style::YELLOW, format!("{}_", clip_left(text, width - 13)))
+            }
+            _ if self.query.trim().is_empty() => paint(Style::DIM, "no filter"),
+            _ => clip_left(&self.query, width - 12),
+        };
+        lines.push(format!("{}{search}", label("Search")));
 
         // A row is: mark, model, build (in a wide window), size, status.
         let build_width = if width >= BUILD_MIN_WINDOW {
@@ -459,7 +572,7 @@ impl<'a> State<'a> {
         } else {
             String::new()
         };
-        lines.push(paint.paint(
+        lines.push(paint(
             Style::DIM,
             format!(
                 "{:MARK_WIDTH$}{:<model_width$}{build_heading}  {:>SIZE_WIDTH$}  {}",
@@ -468,8 +581,7 @@ impl<'a> State<'a> {
         ));
 
         let rows = self.rows();
-        let visible = self.visible();
-        let current = visible.get(self.cursor).copied();
+        let current = self.visible.get(self.cursor).copied();
         for line in self.offset..self.offset + Self::page(height) {
             lines.push(match rows.get(line) {
                 Some(Row::Heading {
@@ -478,49 +590,56 @@ impl<'a> State<'a> {
                     total,
                 }) => format!(
                     " {}{}",
-                    paint.paint(Style::BOLD, group.title()),
-                    paint.paint(Style::DIM, format!("  {selected} of {total} selected"))
+                    paint(Style::BOLD, group.title()),
+                    paint(Style::DIM, format!("  {selected} of {total} selected"))
                 ),
-                Some(Row::Build(i)) => {
-                    self.row(*i, Some(*i) == current, model_width, build_width, paint)
-                }
+                Some(Row::Build(i)) => self.row(*i, Some(*i) == current, model_width, build_width),
                 None => String::new(),
             });
         }
 
         match current {
             Some(i) => {
-                let position = format!("build {} of {}", self.cursor + 1, visible.len());
-                lines.extend(self.details(i, &position, width, paint));
+                let position = format!("build {} of {}", self.cursor + 1, self.visible.len());
+                lines.extend(self.details(i, &position, width));
             }
             None => {
                 lines.push(rule());
-                lines.push(paint.paint(Style::DIM, " No model has this use case."));
+                lines.push(paint(Style::DIM, " No builds match the current filters."));
                 lines.extend([String::new(), String::new(), String::new()]);
             }
         }
         lines.push(rule());
-        if self.is_editing() {
-            let text = " Type the folder for the downloads. A leading ~ is your home folder.";
-            lines.push(paint.paint(Style::DIM, text));
-            lines.push(keys(&[("Enter", "accept"), ("Esc", "cancel")], paint));
-        } else {
-            let moving = [
-                ("Up/Down", "move"),
-                ("Space", "select"),
-                ("Enter", "download"),
-                ("q", "quit"),
-            ];
-            let choosing = [
-                ("e", "essential"),
-                ("s", "supported"),
-                ("a", "all"),
-                ("n", "none"),
-                ("u", "use case"),
-                ("l", "location"),
-            ];
-            lines.push(keys(&moving, paint));
-            lines.push(keys(&choosing, paint));
+        match &self.edit {
+            Some(Edit::Location(_)) => {
+                let text = " Type the folder for the downloads. A leading ~ is your home folder.";
+                lines.push(paint(Style::DIM, text));
+                lines.push(keys(&[("Enter", "accept"), ("Esc", "cancel")]));
+            }
+            Some(Edit::Search { .. }) => {
+                let text = " Search as you type by repo or filename. Empty search clears it.";
+                lines.push(paint(Style::DIM, text));
+                lines.push(keys(&[("Enter", "keep"), ("Esc", "cancel")]));
+            }
+            None => {
+                let moving = [
+                    ("Up/Down", "move"),
+                    ("Space", "toggle build"),
+                    ("Enter", "review"),
+                    ("/", "search"),
+                    ("q", "quit"),
+                ];
+                let presets = [("e", "essential"), ("s", "supported"), ("a", "all")];
+                let other = [("n", "clear all"), ("u", "case"), ("l", "folder")];
+                lines.push(keys(&moving));
+                lines.push(format!(
+                    "{}{}  {}{}",
+                    paint(Style::DIM, " Shown:"),
+                    keys(&presets),
+                    paint(Style::DIM, "│"),
+                    keys(&other)
+                ));
+            }
         }
         lines
     }
@@ -529,14 +648,7 @@ impl<'a> State<'a> {
     ///
     /// The row under the cursor is drawn as one highlighted bar. `build_width`
     /// is zero in a window that is too narrow for the build column.
-    fn row(
-        &self,
-        i: usize,
-        current: bool,
-        model_width: usize,
-        build_width: usize,
-        paint: Painter,
-    ) -> String {
+    fn row(&self, i: usize, current: bool, model_width: usize, build_width: usize) -> String {
         let candidate = &self.candidates[i];
         let mark = if self.selected[i] { "[x]" } else { "[ ]" };
         let id = clip(candidate.model().id(), model_width);
@@ -554,35 +666,32 @@ impl<'a> State<'a> {
         if current {
             let line =
                 format!(" > {mark} {id}{pad}{build}  {size:>SIZE_WIDTH$}  {status:<STATUS_WIDTH$}");
-            return paint.paint(Style::SELECTED, line);
+            return paint(Style::SELECTED, line);
         }
         let (publisher, name) = match id.split_once('/') {
             Some((publisher, name)) => (format!("{publisher}/"), name),
             None => (String::new(), id.as_str()),
         };
         let (mark, name) = if self.selected[i] {
-            (
-                paint.paint(Style::GREEN, mark),
-                paint.paint(Style::BOLD, name),
-            )
+            (paint(Style::GREEN, mark), paint(Style::BOLD, name))
         } else {
-            (paint.paint(Style::DIM, mark), name.to_owned())
+            (paint(Style::DIM, mark), name.to_owned())
         };
         format!(
             "   {mark} {}{name}{pad}{}  {size:>SIZE_WIDTH$}  {}",
-            paint.paint(Style::DIM, publisher),
-            paint.paint(Style::DIM, build),
-            paint.paint(style, status)
+            paint(Style::DIM, publisher),
+            paint(Style::DIM, build),
+            paint(style, status)
         )
     }
 
     /// Draws the details of candidate `i`: a title with the repo id and
     /// `position`, then the file, how the build runs, the model and how far
     /// its publisher can be trusted.
-    fn details(&self, i: usize, position: &str, width: usize, paint: Painter) -> [String; 5] {
+    fn details(&self, i: usize, position: &str, width: usize) -> [String; 5] {
         let candidate = &self.candidates[i];
         let (model, build) = (candidate.model(), candidate.build());
-        let dim = |text: &str| paint.paint(Style::DIM, text);
+        let dim = |text: &str| paint(Style::DIM, text);
 
         // The title is a rule with the repo id on the left and the position
         // on the right: 10 characters of it are rule ends and spaces.
@@ -591,7 +700,7 @@ impl<'a> State<'a> {
         let title = format!(
             " {} {} {} {} {}",
             dim("──"),
-            paint.paint(Style::BOLD, id),
+            paint(Style::BOLD, id),
             dim(&fill),
             dim(position),
             dim("──")
@@ -618,19 +727,29 @@ impl<'a> State<'a> {
             ""
         };
         let separator = if essential.is_empty() { "" } else { " · " };
-        // The likes and the credibility are live, or those of the catalogue.
-        let source = match &self.fetched {
-            Some(ago) if model.is_live() => format!("fetched {ago}"),
-            _ if model.data_date().is_empty() => "built-in list".to_owned(),
-            _ => format!("list of {}", model.data_date()),
+        // A repo missing from the refresh still uses its built-in numbers.
+        let live = self.popularity.as_ref().and_then(|popularity| {
+            model
+                .live_popularity(popularity)
+                .map(|(likes, credibility)| (likes, credibility, popularity.age()))
+        });
+        let (likes, credibility, source) = match live {
+            Some((likes, credibility, age)) => {
+                (likes, credibility, format!("fetched {}", ago(age)))
+            }
+            None => {
+                let source = if model.data_date().is_empty() {
+                    "built-in list".to_owned()
+                } else {
+                    format!("list of {}", model.data_date())
+                };
+                (model.likes(), model.credibility(), source)
+            }
         };
         let about_model = format!(
-            "{separator}{} · {} likes ({source})",
-            model.category().name(),
-            model.likes()
+            "{separator}{} · {likes} likes ({source})",
+            model.category().name()
         );
-
-        let credibility = model.credibility();
         let trust_style = match credibility {
             Credibility::High => Style::GREEN,
             Credibility::Medium => Style::YELLOW,
@@ -648,55 +767,71 @@ impl<'a> State<'a> {
         };
         [
             title,
-            detail("File", Style::BOLD, &file, &about_file, room, paint),
-            detail("Runs", style, how, &about_run, room, paint),
-            detail("Model", Style::YELLOW, essential, &about_model, room, paint),
+            detail("File", Style::BOLD, &file, &about_file, room),
+            detail("Runs", style, how, &about_run, room),
+            detail("Model", Style::YELLOW, essential, &about_model, room),
             detail(
                 "Trust",
                 trust_style,
                 &format!("credibility {}", credibility.name()),
                 &format!(" · {publisher}{gated}"),
                 room,
-                paint,
             ),
         ]
     }
 }
 
+/// Matches a nonempty, lowercased query against the repo, build name and
+/// actual repo-relative paths. ASCII metadata needs no lowercase copy.
+fn matches_query(candidate: &Candidate<'_>, query: &str) -> bool {
+    let contains = |text: &str| {
+        if text.is_ascii() {
+            text.as_bytes()
+                .windows(query.len())
+                .any(|window| window.eq_ignore_ascii_case(query.as_bytes()))
+        } else {
+            text.to_lowercase().contains(query)
+        }
+    };
+    let build = candidate.build();
+    contains(candidate.model().id())
+        || contains(build.file())
+        || build.files().iter().any(|file| contains(file.path()))
+}
+
+/// Formats a rough time in the past, such as `5 min ago`.
+fn ago(age: Duration) -> String {
+    match age.as_secs() {
+        0 => "just now".to_owned(),
+        seconds @ 1..60 => format!("{seconds} sec ago"),
+        seconds @ 60..3_600 => format!("{} min ago", seconds / 60),
+        seconds @ 3_600..86_400 => format!("{} h ago", seconds / 3_600),
+        86_400..172_800 => "1 day ago".to_owned(),
+        seconds => format!("{} days ago", seconds / 86_400),
+    }
+}
+
 /// Formats one line of the details: a label, a text in `style` and a dim
 /// rest. The line is cut to `room` characters after the label.
-fn detail(
-    label: &str,
-    style: Style,
-    head: &str,
-    rest: &str,
-    room: usize,
-    paint: Painter,
-) -> String {
+fn detail(label: &str, style: Style, head: &str, rest: &str, room: usize) -> String {
     let head = clip(head, room);
     let rest = clip(rest, room - head.chars().count());
     let label = format!(" {label:<width$} ", width = DETAIL_INDENT - 2);
     format!(
         "{}{}{}",
-        paint.paint(Style::DIM, label),
-        paint.paint(style, head),
-        paint.paint(Style::DIM, rest)
+        paint(Style::DIM, label),
+        paint(style, head),
+        paint(Style::DIM, rest)
     )
 }
 
 /// Formats a line of key help: each key in bold, followed by what it does.
-fn keys(pairs: &[(&str, &str)], paint: Painter) -> String {
+fn keys(pairs: &[(&str, &str)]) -> String {
     let parts: Vec<String> = pairs
         .iter()
-        .map(|(key, effect)| {
-            format!(
-                "{} {}",
-                paint.paint(Style::BOLD, key),
-                paint.paint(Style::DIM, effect)
-            )
-        })
+        .map(|(key, effect)| format!("{} {}", paint(Style::BOLD, key), paint(Style::DIM, effect)))
         .collect();
-    format!(" {}", parts.join("   "))
+    format!(" {}", parts.join("  "))
 }
 
 /// Returns the text of the build column: the file name of a build that is
@@ -738,8 +873,7 @@ fn acts(action: Action, width: usize, height: usize) -> bool {
 
 /// Returns the action of a key, or `None` for a key without one.
 ///
-/// `editing` says whether the user edits the download location, where
-/// letters are text and not commands.
+/// In either editor, letters are text and not commands.
 pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return (key.code == KeyCode::Char('c')).then_some(Action::Interrupt);
@@ -766,7 +900,9 @@ pub(crate) fn action(key: KeyEvent, editing: bool) -> Option<Action> {
         KeyCode::Char('a') => Some(Action::Select(Preset::All)),
         KeyCode::Char('n') => Some(Action::Clear),
         KeyCode::Char('u') => Some(Action::NextUseCase),
+        KeyCode::Char('f') => Some(Action::ToggleFit),
         KeyCode::Char('l') => Some(Action::EditLocation),
+        KeyCode::Char('/') => Some(Action::EditSearch),
         KeyCode::Enter => Some(Action::Accept),
         KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
         _ => None,
@@ -783,40 +919,54 @@ impl Drop for Terminal {
     }
 }
 
-/// Shows the screen until the user accepts the selection or leaves.
+/// Shows the screen until the user requests a review or leaves.
 ///
 /// `free` returns the free space of a download location. It is called at
 /// the start and each time the user changes the location. `problems`
 /// returns why a location cannot take a selection. It is called when the
-/// user accepts: with a problem the screen stays open and shows it, so that
-/// the selection is not lost.
+/// user requests a review: with a problem the screen stays open and shows
+/// it, so that the selection is not lost. `refresh` is polled while pending,
+/// so new popularity numbers appear without a keypress.
 ///
 /// # Errors
 ///
 /// Returns an error when the terminal cannot be read or written.
 pub(crate) fn run(
     state: &mut State<'_>,
-    paint: Painter,
     free: impl Fn(&str) -> Option<Gib>,
-    problems: impl Fn(&str, &[bool]) -> Vec<String>,
+    problems: impl Fn(&str, &[Candidate<'_>], &[bool]) -> Vec<String>,
+    mut refresh: Option<&mut Refresh<'_>>,
 ) -> io::Result<Flow> {
     state.set_free(free(state.location()));
     enter_full_screen()?;
     let _terminal = Terminal;
     let mut out = io::stdout();
-    loop {
+    'draw: loop {
         let (width, height) = terminal::size()?;
         let (width, height) = (usize::from(width), usize::from(height));
         // The window may have a new size.
         state.scroll(State::page(height));
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-        for (row, line) in state.render(width, height, paint).iter().enumerate() {
+        for (row, line) in state.render(width, height).iter().enumerate() {
             let Ok(row) = u16::try_from(row) else { break };
             queue!(out, MoveTo(0, row), Print(line))?;
         }
         out.flush()?;
 
-        // Any other event, such as a resize, only redraws the screen.
+        while let Some(pending) = refresh.as_deref_mut() {
+            match pending.poll() {
+                Poll::Ready(popularity) => {
+                    refresh = None;
+                    if let Some(popularity) = popularity {
+                        state.popularity = Some(popularity);
+                        continue 'draw;
+                    }
+                }
+                Poll::Pending if event::poll(POPULARITY_POLL)? => break,
+                Poll::Pending => {}
+            }
+        }
+        // A terminal event other than a key, such as a resize, only redraws.
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -828,11 +978,12 @@ pub(crate) fn run(
         else {
             continue;
         };
-        let location = state.location().to_owned();
+        let location = (action == Action::Accept && matches!(state.edit, Some(Edit::Location(_))))
+            .then(|| state.location().to_owned());
         match state.apply(action, State::page(height)) {
             Flow::Continue => {}
             Flow::Download => {
-                let found = problems(state.location(), state.selected());
+                let found = problems(state.location(), state.candidates(), state.selected());
                 if found.is_empty() {
                     return Ok(Flow::Download);
                 }
@@ -840,7 +991,7 @@ pub(crate) fn run(
             }
             flow => return Ok(flow),
         }
-        if state.location() != location {
+        if location.is_some_and(|location| state.location() != location) {
             state.set_free(free(state.location()));
         }
     }
@@ -849,9 +1000,8 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{self, plain};
+    use crate::fixtures;
     use oracle_core::catalogue::Catalogue;
-    use oracle_core::popularity;
     use oracle_core::store::SavedList;
 
     /// Returns a catalogue of five models: two security models and three
@@ -863,7 +1013,7 @@ mod tests {
              gen/three,three.gguf,three.gguf,3221225472,\n\
              gen/four,four.gguf,four.gguf,4294967296,\n\
              lab/a-model-with-a-very-long-name-that-does-not-fit-the-column-of-a-narrow-window,whole repo,a.safetensors,5368709120,\n\
-             lab/a-model-with-a-very-long-name-that-does-not-fit-the-column-of-a-narrow-window,whole repo,b.json,0,\n",
+             lab/a-model-with-a-very-long-name-that-does-not-fit-the-column-of-a-narrow-window,whole repo,config/b.json,0,\n",
             fixtures::FILES
         );
         fixtures::catalogue(
@@ -905,7 +1055,6 @@ mod tests {
     fn state<'a>(catalogue: &'a Catalogue, saved: &'a SavedList) -> State<'a> {
         State::new(
             select::candidates(catalogue, saved),
-            Preset::Essential,
             UseCase::All,
             "Test machine",
             "~/models",
@@ -924,19 +1073,19 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_starts_with_the_preset_and_toggles_builds() {
+    fn the_screen_starts_empty_and_space_toggles_one_build() {
         let catalogue = catalogue();
         let saved = saved();
         let mut state = state(&catalogue, &saved);
-        assert_eq!(picked(&state), ["sec/one", "gen/three"]);
+        assert!(picked(&state).is_empty());
 
-        // The cursor starts on the first build. Space deselects it.
         assert_eq!(state.apply(Action::Toggle, 5), Flow::Continue);
-        assert_eq!(picked(&state), ["gen/three"]);
-        state.apply(Action::Down, 5);
+        assert_eq!(picked(&state), ["sec/one"]);
         state.apply(Action::Down, 5);
         state.apply(Action::Toggle, 5);
-        assert_eq!(picked(&state), ["gen/three", "sec/two"]);
+        assert_eq!(picked(&state), ["sec/one", "gen/three"]);
+        state.apply(Action::Toggle, 5);
+        assert_eq!(picked(&state), ["sec/one"]);
     }
 
     #[test]
@@ -950,7 +1099,7 @@ mod tests {
         assert_eq!(picked(&state).len(), 5);
         state.apply(Action::Clear, 5);
         assert!(picked(&state).is_empty());
-        // Nothing is selected, so Enter does not start a download.
+        // Nothing is selected, so Enter does not open a review.
         assert_eq!(state.apply(Action::Accept, 5), Flow::Continue);
         state.apply(Action::Toggle, 5);
         assert_eq!(state.apply(Action::Accept, 5), Flow::Download);
@@ -966,15 +1115,122 @@ mod tests {
         state.apply(Action::Select(Preset::All), 5);
         state.apply(Action::NextUseCase, 5);
         assert_eq!(picked(&state), ["sec/one", "sec/two"]);
-        let lines = state.render(100, 20, plain()).join("\n");
+        let lines = state.render(100, 20).join("\n");
         assert!(lines.contains("[security]"));
         assert!(lines.contains("sec/two") && !lines.contains("gen/four"));
         assert!(lines.contains("2 builds, 3.0 GiB"));
 
         state.apply(Action::NextUseCase, 5);
         assert!(picked(&state).is_empty());
-        let lines = state.render(100, 20, plain()).join("\n");
+        let lines = state.render(100, 20).join("\n");
         assert!(lines.contains("[coding]") && lines.contains("gen/four"));
+    }
+
+    #[test]
+    fn search_filters_live_by_repo_build_name_and_constituent_path() {
+        let catalogue = catalogue();
+        let saved = saved();
+        let mut state = state(&catalogue, &saved);
+        let page = State::page(24);
+        state.apply(Action::Toggle, page);
+
+        for (query, found) in [
+            ("GeN/", "build 1 of 2"),
+            ("TWO.GGUF", "build 1 of 1"),
+            ("WHOLE REPO", "build 1 of 1"),
+            ("CONFIG/B.JSON", "build 1 of 1"),
+        ] {
+            state.apply(Action::EditSearch, page);
+            for c in query.chars() {
+                state.apply(Action::Insert(c), page);
+            }
+            let lines = state.render(MIN_WIDTH, 24).join("\n");
+            assert!(lines.contains(found), "{query}: {lines}");
+            assert!(lines.contains("1 build, 1.0 GiB (1 hidden)"));
+            assert_eq!(picked(&state), ["sec/one"]);
+            if query == "GeN/" {
+                assert_eq!(state.apply(Action::Accept, page), Flow::Continue);
+                assert!(state.render(MIN_WIDTH, 24)[4].contains(query));
+                state.apply(Action::EditSearch, page);
+                for _ in query.chars() {
+                    state.apply(Action::Delete, page);
+                }
+                state.apply(Action::Accept, page);
+            } else {
+                assert_eq!(state.apply(Action::Cancel, page), Flow::Continue);
+            }
+            assert!(state.render(MIN_WIDTH, 24)[4].contains("no filter"));
+        }
+        assert_eq!(picked(&state), ["sec/one"]);
+    }
+
+    #[test]
+    fn cancelling_search_restores_the_query_and_presets_only_select_shown_builds() {
+        let catalogue = catalogue();
+        let saved = saved();
+        let mut state = state(&catalogue, &saved);
+        let page = State::page(24);
+        state.apply(Action::Toggle, page);
+        state.apply(Action::EditSearch, page);
+        for c in "gen/".chars() {
+            state.apply(Action::Insert(c), page);
+        }
+        state.apply(Action::Accept, page);
+        state.apply(Action::EditSearch, page);
+        state.apply(Action::Insert('z'), page);
+        assert!(
+            state
+                .render(MIN_WIDTH, 24)
+                .join("\n")
+                .contains("No builds match")
+        );
+        state.apply(Action::Cancel, page);
+        state.apply(Action::Select(Preset::All), page);
+        assert_eq!(picked(&state), ["sec/one", "gen/three", "gen/four"]);
+        state.apply(Action::Clear, page);
+        assert!(picked(&state).is_empty());
+    }
+
+    #[test]
+    fn fits_in_memory_requires_native_fit_and_combines_with_other_filters() {
+        let catalogue = catalogue();
+        let saved = saved();
+        let mut state = state(&catalogue, &saved);
+        let page = State::page(24);
+        state.apply(Action::ToggleFit, page);
+        let lines = state.render(MIN_WIDTH, 24).join("\n");
+        assert!(lines.contains("fits in memory: on"));
+        assert!(lines.contains("build 1 of 1") && lines.contains("sec/one"));
+        state.apply(Action::Select(Preset::All), page);
+        assert_eq!(picked(&state), ["sec/one"]);
+
+        state.apply(Action::EditSearch, page);
+        state.apply(Action::Insert('g'), page);
+        state.apply(Action::Insert('e'), page);
+        state.apply(Action::Insert('n'), page);
+        state.apply(Action::Accept, page);
+        assert!(
+            state
+                .render(MIN_WIDTH, 24)
+                .join("\n")
+                .contains("No builds match")
+        );
+        state.apply(Action::ToggleFit, page);
+        assert!(
+            state
+                .render(MIN_WIDTH, 24)
+                .join("\n")
+                .contains("build 1 of 2")
+        );
+        state.apply(Action::NextUseCase, page);
+        state.apply(Action::Select(Preset::All), page);
+        assert_eq!(picked(&state), ["sec/one"]);
+        assert!(
+            state
+                .render(MIN_WIDTH, 24)
+                .join("\n")
+                .contains("No builds match")
+        );
     }
 
     #[test]
@@ -1019,7 +1275,7 @@ mod tests {
         // While editing, letters are text. A cancelled edit changes nothing.
         state.apply(Action::Delete, 5);
         state.apply(Action::Insert('q'), 5);
-        assert!(state.render(100, 20, plain())[1].contains("~/modelq_"));
+        assert!(state.render(100, 20)[1].contains("~/modelq_"));
         state.apply(Action::Cancel, 5);
         assert_eq!(state.location(), "~/models");
 
@@ -1041,7 +1297,8 @@ mod tests {
         let saved = saved();
         let mut state = state(&catalogue, &saved);
         state.set_free(Some(Gib::new(3.5)));
-        let lines = state.render(100, 24, plain());
+        state.apply(Action::Select(Preset::Essential), 10);
+        let lines = state.render(100, 24);
         assert_eq!(lines.len(), 24);
         assert_eq!(lines[0], " sea-oracle download  for Test machine");
         assert_eq!(lines[1], " Location  ~/models  3.5 GiB free");
@@ -1050,20 +1307,20 @@ mod tests {
             lines[2],
             " Selected  2 builds, 4.0 GiB  more than the free space"
         );
-        assert_eq!(lines[3], " Use case  [all]  security   coding ");
-        assert_eq!(lines[4], format!(" {}", "─".repeat(98)));
+        assert!(lines[3].contains("[all]") && lines[3].contains("fits in memory: off"));
+        assert_eq!(lines[4], " Search    no filter");
         assert!(lines.iter().all(|line| line.chars().count() <= 100));
         // What Enter found is shown in place of the hint, until the next key.
         state.set_problem("The location has too little free space for 4.0 GiB.".to_owned());
         assert_eq!(
-            state.render(100, 24, plain())[2],
+            state.render(100, 24)[2],
             " Selected  2 builds, 4.0 GiB  The location has too little free space for 4.0 GiB."
         );
-        let narrow = state.render(72, 24, plain());
+        let narrow = state.render(72, 24);
         assert!(narrow[2].ends_with('…') && narrow[2].chars().count() <= 72);
         state.apply(Action::Down, 5);
         assert_eq!(
-            state.render(100, 24, plain())[2],
+            state.render(100, 24)[2],
             " Selected  2 builds, 4.0 GiB  more than the free space"
         );
     }
@@ -1073,8 +1330,9 @@ mod tests {
         let catalogue = catalogue();
         let saved = saved();
         let mut state = state(&catalogue, &saved);
+        state.apply(Action::Select(Preset::Essential), 10);
         state.apply(Action::Down, 10);
-        let lines = state.render(100, 24, plain());
+        let lines = state.render(100, 24);
         let columns: Vec<&str> = lines[5].split_whitespace().collect();
         assert_eq!(columns, ["MODEL", "BUILD", "SIZE", "HOW", "IT", "RUNS"]);
         assert_eq!(lines[6], " Essential models that run  2 of 2 selected");
@@ -1103,7 +1361,7 @@ mod tests {
         assert_eq!(lines[14], "");
 
         // A narrow window has no build column.
-        let narrow = state.render(MIN_WIDTH, 24, plain());
+        let narrow = state.render(MIN_WIDTH, 24);
         assert!(!narrow[5].contains("BUILD"));
         assert_eq!(
             narrow[7],
@@ -1117,7 +1375,7 @@ mod tests {
         let saved = saved();
         let mut state = state(&catalogue, &saved);
         state.apply(Action::Down, 10);
-        let lines = state.render(100, 24, plain());
+        let lines = state.render(100, 24);
         // The title is as wide as the rules: 99 characters.
         let title = format!(" ── gen/three {} build 2 of 5 ──", "─".repeat(69));
         assert_eq!(lines[16], title);
@@ -1138,18 +1396,35 @@ mod tests {
         assert_eq!(lines[21], format!(" {}", "─".repeat(98)));
         assert_eq!(
             lines[22],
-            " Up/Down move   Space select   Enter download   q quit"
+            " Up/Down move  Space toggle build  Enter review  / search  q quit"
         );
 
         // The last build does not run, is not essential and has two files.
         state.apply(Action::Last, 10);
-        let lines = state.render(100, 24, plain());
+        let lines = state.render(100, 24);
         assert_eq!(
             lines[17],
             " File   whole repo · safetensors · 2 files · 5.0 GiB"
         );
         assert_eq!(lines[18], " Runs   not on the device of this list");
         assert_eq!(lines[19], " Model  stock · 5 likes (built-in list)");
+    }
+
+    #[test]
+    fn an_age_is_given_in_the_unit_that_suits_it() {
+        let ages = [
+            (0, "just now"),
+            (59, "59 sec ago"),
+            (60, "1 min ago"),
+            (3_599, "59 min ago"),
+            (3_600, "1 h ago"),
+            (86_399, "23 h ago"),
+            (86_400, "1 day ago"),
+            (172_800, "2 days ago"),
+        ];
+        for (seconds, text) in ages {
+            assert_eq!(ago(Duration::from_secs(seconds)), text);
+        }
     }
 
     #[test]
@@ -1162,33 +1437,28 @@ mod tests {
             "model,likes,downloads_all_time\ngen/three,150,20000\n",
         )
         .unwrap();
-        // The numbers were saved just now, so nothing is fetched.
-        let live = popularity::current(&catalogue(), &path, || panic!("a fetch was started"));
+        let live = Popularity::load(&path);
         std::fs::remove_dir_all(&folder).unwrap();
 
-        let catalogue = catalogue().with_popularity(&live.unwrap());
+        let catalogue = catalogue();
         let saved = saved();
         let mut state = State::new(
             select::candidates(&catalogue, &saved),
-            Preset::Essential,
             UseCase::All,
             "Test machine",
             "~/models",
-            Some("12 min ago"),
+            live,
         );
         state.apply(Action::Down, 10);
-        let lines = state.render(100, 24, plain());
-        assert_eq!(
-            lines[19],
-            " Model  essential · uncensored · 150 likes (fetched 12 min ago)"
-        );
+        let lines = state.render(100, 24);
+        assert!(lines[19].starts_with(" Model  essential · uncensored · 150 likes (fetched "));
         assert_eq!(
             lines[20],
             " Trust  credibility medium · publisher not verified"
         );
         // A model without live numbers keeps those of the catalogue.
         state.apply(Action::Up, 10);
-        let lines = state.render(100, 24, plain());
+        let lines = state.render(100, 24);
         assert_eq!(
             lines[19],
             " Model  essential · security-tuned · 9 likes (built-in list)"
@@ -1201,12 +1471,12 @@ mod tests {
         let saved = saved();
         let mut state = state(&catalogue, &saved);
         state.apply(Action::Last, 10);
-        let lines = state.render(MIN_WIDTH, 24, plain());
+        let lines = state.render(MIN_WIDTH, 24);
         assert!(lines[13].contains("lab/a-model-with-a-very-long-n") && lines[13].contains('…'));
         assert!(lines[16].contains('…') && lines[16].ends_with(" build 5 of 5 ──"));
         assert!(lines.iter().all(|line| line.chars().count() <= MIN_WIDTH));
-        assert!(state.render(40, 24, plain())[0].contains("too small"));
-        assert!(state.render(100, MIN_HEIGHT - 1, plain())[0].contains("too small"));
+        assert!(state.render(40, 24)[0].contains("too small"));
+        assert!(state.render(100, MIN_HEIGHT - 1)[0].contains("too small"));
         assert_eq!(clip_left("/a/long/path", 6), "…/path");
     }
 
@@ -1222,10 +1492,22 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_commands_in_the_list_and_text_in_the_location() {
+    fn keys_are_commands_in_the_list_and_text_in_editors() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert_eq!(action(key(KeyCode::Char(' ')), false), Some(Action::Toggle));
         assert_eq!(action(key(KeyCode::Char('q')), false), Some(Action::Cancel));
+        assert_eq!(
+            action(key(KeyCode::Char('/')), false),
+            Some(Action::EditSearch)
+        );
+        assert_eq!(
+            action(key(KeyCode::Char('f')), false),
+            Some(Action::ToggleFit)
+        );
+        assert_eq!(
+            action(key(KeyCode::Char('/')), true),
+            Some(Action::Insert('/'))
+        );
         assert_eq!(
             action(key(KeyCode::Char('q')), true),
             Some(Action::Insert('q'))

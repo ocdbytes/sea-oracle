@@ -132,8 +132,13 @@ pub mod fixtures {
     pub const BUILDS: &str = "model,build_file,format,build_gib,table_gib,revision\n";
     /// The header of `data/files.csv`.
     pub const FILES: &str = "model,build_file,path,bytes,sha256\n";
+    /// The header of `data/engines.csv`.
+    pub const ENGINES: &str = "engine\n";
     /// The header of `data/support.csv`.
     pub const SUPPORT: &str = "engine,family,formats,publishers,apple,cpu_only,methods\n";
+
+    /// The SHA-256 of `abc`.
+    pub const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
     /// Returns the catalogue of the rows of the four files, each given
     /// without its header.
@@ -150,7 +155,7 @@ pub mod fixtures {
         crate::catalogue::Catalogue::from_csv(
             &format!("{MODELS}{models}"),
             &format!("{BUILDS}{builds}"),
-            &format!("engine\n{engines}"),
+            &format!("{ENGINES}{engines}"),
             &format!("{SUPPORT}{support}"),
         )
         .unwrap()

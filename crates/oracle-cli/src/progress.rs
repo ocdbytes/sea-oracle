@@ -18,7 +18,7 @@ use oracle_core::download::Progress;
 
 use crate::format::{file_size, plural};
 use crate::live;
-use crate::style::{Painter, Style};
+use crate::style::{Style, paint};
 
 /// The time span over which the speed is averaged.
 const WINDOW: Duration = Duration::from_secs(10);
@@ -70,13 +70,13 @@ impl Meter {
     /// Shows a report of the core for the files that are being fetched: the
     /// bytes on disk and the peers on the line, and the start of the hash
     /// check as a line of its own.
-    pub(super) fn report(&mut self, progress: Progress, paint: Painter) {
+    pub(super) fn report(&mut self, progress: Progress) {
         match progress {
             Progress::Received(bytes) => self.received(bytes),
             Progress::Peers(peers) => self.note(plural(peers as usize, "peer")),
             Progress::Checking => {
                 self.clear();
-                outln!("  {}", paint.paint(Style::DIM, "checking the SHA-256"));
+                outln!("  {}", paint(Style::DIM, "checking the SHA-256"));
             }
         }
     }

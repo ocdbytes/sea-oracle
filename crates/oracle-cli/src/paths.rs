@@ -17,13 +17,18 @@ fn user_home(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 
 /// Returns the sea-oracle home, or `None` when no home folder is known.
 ///
-/// `env` returns the value of an environment variable. `SEA_ORACLE_HOME` is
-/// read as `--dir` is: a leading `~` is the home folder, and a relative path
-/// is taken from the current folder.
-pub(crate) fn oracle_home(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// `SEA_ORACLE_HOME` is read as `--dir` is: a leading `~` is the home
+/// folder, and a relative path is taken from the current folder.
+pub(crate) fn oracle_home() -> Option<PathBuf> {
+    oracle_home_with(env)
+}
+
+/// Does the work of [`oracle_home`]. `env` returns the value of an
+/// environment variable.
+fn oracle_home_with(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("SEA_ORACLE_HOME")
         .filter(|value| !value.trim().is_empty())
-        .map(|value| expand(&value, &env))
+        .map(|value| expand_with(&value, &env))
         .or_else(|| Some(user_home(&env)?.join(".sea-oracle")))
 }
 
@@ -84,7 +89,7 @@ impl Location {
             (Some(dir), _) if dir.trim().is_empty() => Err(problem(
                 "--dir needs the path of a folder, and got an empty text".to_owned(),
             )),
-            (Some(dir), _) => Ok(expand(dir, env)),
+            (Some(dir), _) => Ok(expand(dir)),
             (None, Some(name)) => {
                 let disks = hardware::disks();
                 let names: Vec<String> = disks.iter().map(Mount::name).collect();
@@ -93,7 +98,7 @@ impl Location {
                     Err(reason) => Err(problem(format!("{reason}{}", listing(&disks)))),
                 }
             }
-            (None, None) => oracle_home(env).map(|home| models(&home)).ok_or_else(|| {
+            (None, None) => oracle_home().map(|home| models(&home)).ok_or_else(|| {
                 problem("no home folder is known; pass --dir or set SEA_ORACLE_HOME".to_owned())
             }),
         }
@@ -161,7 +166,13 @@ fn listing(disks: &[Mount]) -> String {
 /// Turns a path typed by the user into an absolute path, expanding a
 /// leading `~`. A relative path is taken from the current folder, so that
 /// the path names the same folder when the program runs from another one.
-pub(crate) fn expand(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {
+pub(crate) fn expand(text: &str) -> PathBuf {
+    expand_with(text, env)
+}
+
+/// Does the work of [`expand`]. `env` returns the value of an environment
+/// variable.
+fn expand_with(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBuf {
     let text = text.trim();
     let rest = text
         .strip_prefix("~/")
@@ -175,7 +186,13 @@ pub(crate) fn expand(text: &str, env: impl Fn(&str) -> Option<String>) -> PathBu
 }
 
 /// Formats a path for display, with the home folder written as `~`.
-pub(crate) fn display(path: &Path, env: impl Fn(&str) -> Option<String>) -> String {
+pub(crate) fn display(path: &Path) -> String {
+    display_with(path, env)
+}
+
+/// Does the work of [`display`]. `env` returns the value of an environment
+/// variable.
+fn display_with(path: &Path, env: impl Fn(&str) -> Option<String>) -> String {
     match user_home(&env).and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
@@ -199,13 +216,16 @@ mod tests {
         let home = vars(&[("HOME", "/home/u")]);
         let set = vars(&[("HOME", "/home/u"), ("SEA_ORACLE_HOME", "/data/oracle")]);
         assert_eq!(
-            oracle_home(home),
+            oracle_home_with(home),
             Some(PathBuf::from("/home/u/.sea-oracle"))
         );
-        assert_eq!(oracle_home(set), Some(PathBuf::from("/data/oracle")));
+        assert_eq!(oracle_home_with(set), Some(PathBuf::from("/data/oracle")));
         let tilde = vars(&[("HOME", "/home/u"), ("SEA_ORACLE_HOME", "~/oracle")]);
-        assert_eq!(oracle_home(tilde), Some(PathBuf::from("/home/u/oracle")));
-        assert_eq!(oracle_home(vars(&[])), None);
+        assert_eq!(
+            oracle_home_with(tilde),
+            Some(PathBuf::from("/home/u/oracle"))
+        );
+        assert_eq!(oracle_home_with(vars(&[])), None);
         assert_eq!(saved_list(Path::new("/h")), Path::new("/h/supported.csv"));
         assert_eq!(likes(Path::new("/h")), Path::new("/h/likes.csv"));
         assert_eq!(models(Path::new("/h")), Path::new("/h/models"));
@@ -257,17 +277,17 @@ mod tests {
     #[test]
     fn a_tilde_is_expanded_and_shown_again() {
         let home = || vars(&[("HOME", "/home/u")]);
-        assert_eq!(expand("~/models", home()), Path::new("/home/u/models"));
-        assert_eq!(expand(" ~ ", home()), Path::new("/home/u"));
-        assert_eq!(expand("/mnt/disk", home()), Path::new("/mnt/disk"));
+        assert_eq!(expand_with("~/models", home()), Path::new("/home/u/models"));
+        assert_eq!(expand_with(" ~ ", home()), Path::new("/home/u"));
+        assert_eq!(expand_with("/mnt/disk", home()), Path::new("/mnt/disk"));
         let here = std::env::current_dir().unwrap();
-        assert_eq!(expand("~other/x", home()), here.join("~other/x"));
-        assert_eq!(expand("models", home()), here.join("models"));
+        assert_eq!(expand_with("~other/x", home()), here.join("~other/x"));
+        assert_eq!(expand_with("models", home()), here.join("models"));
         assert_eq!(
-            display(Path::new("/home/u/.sea-oracle/models"), home()),
+            display_with(Path::new("/home/u/.sea-oracle/models"), home()),
             "~/.sea-oracle/models"
         );
-        assert_eq!(display(Path::new("/home/u"), home()), "~");
-        assert_eq!(display(Path::new("/mnt/disk"), home()), "/mnt/disk");
+        assert_eq!(display_with(Path::new("/home/u"), home()), "~");
+        assert_eq!(display_with(Path::new("/mnt/disk"), home()), "/mnt/disk");
     }
 }

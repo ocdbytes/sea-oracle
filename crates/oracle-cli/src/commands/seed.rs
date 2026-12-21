@@ -26,7 +26,7 @@ use super::{Result, command_for, load_record};
 use crate::format::{clip, file_size, gib, plural};
 use crate::live;
 use crate::paths;
-use crate::style::{Painter, Style};
+use crate::style::{Style, paint};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
 pub(crate) struct Args {
@@ -58,8 +58,8 @@ fn status(seeded: usize, peers: u32, uploaded: u64) -> String {
 ///
 /// The index is asked only for the repos without a torrent file in the
 /// location.
-fn seeds_of(found: &Seedable, root: &Path, paint: Painter) -> Result<(Vec<Seed>, usize)> {
-    let dim = |text: String| paint.paint(Style::DIM, text);
+fn seeds_of(found: &Seedable, root: &Path) -> Result<(Vec<Seed>, usize)> {
+    let dim = |text: String| paint(Style::DIM, text);
     if found.refused() > 0 {
         let text = format!(
             "{} not seeded: the repo is gated, or its licence is not Apache-2.0 or MIT.",
@@ -134,7 +134,7 @@ fn seeds_of(found: &Seedable, root: &Path, paint: Painter) -> Result<(Vec<Seed>,
         let bytes: u64 = transfers.iter().map(Transfer::bytes).sum();
         outln!(
             "  {}  {}",
-            paint.paint(Style::BOLD, repo),
+            paint(Style::BOLD, repo),
             dim(format!(
                 "{}, {}, {source}",
                 plural(transfers.len(), "file"),
@@ -148,7 +148,7 @@ fn seeds_of(found: &Seedable, root: &Path, paint: Painter) -> Result<(Vec<Seed>,
 
 /// Prints the last state of a seeding session, and the torrents that were
 /// not seeded. `drawn` is true when a status line was redrawn in place.
-fn report(last: Seeding, drawn: bool, root: &Path, paint: Painter) {
+fn report(last: Seeding, drawn: bool, root: &Path) {
     if drawn {
         outln!();
     } else {
@@ -161,7 +161,7 @@ fn report(last: Seeding, drawn: bool, root: &Path, paint: Painter) {
             plural(last.unlisted(), "torrent"),
             torrent::STALL.as_secs()
         );
-        outln!("{}", paint.paint(Style::YELLOW, text));
+        outln!("{}", paint(Style::YELLOW, text));
     }
     if last.rejected() > 0 {
         let text = format!(
@@ -171,7 +171,7 @@ fn report(last: Seeding, drawn: bool, root: &Path, paint: Painter) {
             plural(last.rejected(), "torrent"),
             command_for("verify", root)
         );
-        outln!("{}", paint.paint(Style::YELLOW, text));
+        outln!("{}", paint(Style::YELLOW, text));
     }
 }
 
@@ -182,19 +182,19 @@ fn report(last: Seeding, drawn: bool, root: &Path, paint: Painter) {
 /// Returns an error when the location is not known, the record cannot be
 /// read, a file to seed cannot be opened, or the torrent client cannot
 /// start.
-pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
+pub(crate) fn run(args: &Args) -> Result<()> {
     let root = args.location.path()?;
-    let Some(installed) = load_record(&root, paint)? else {
+    let Some(installed) = load_record(&root)? else {
         return Ok(());
     };
     let found = installed.seedable(&Catalogue::load()?, &root)?;
     let screen = if args.plain {
         None
     } else {
-        let info = vec![format!("Location  {}", paths::display(&root, paths::env))];
-        live::start("sea-oracle seed", info, "", paint)
+        let info = vec![format!("Location  {}", paths::display(&root))];
+        live::start("sea-oracle seed", info, "")
     };
-    let (seeds, asked) = seeds_of(&found, &root, paint)?;
+    let (seeds, asked) = seeds_of(&found, &root)?;
     if seeds.is_empty() {
         outln!("No downloaded build can be seeded.");
         return Ok(());
@@ -213,7 +213,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         "Checking the files against their torrents, then seeding {until}. {who} see your \
          address."
     );
-    outln!("\n{}", paint.paint(Style::DIM, text));
+    outln!("\n{}", paint(Style::DIM, text));
     let limit = args
         .minutes
         .map(|minutes| Duration::from_secs(minutes.saturating_mul(60)));
@@ -242,7 +242,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
         }
     })?;
     drop(screen);
-    report(last, drawn > 0, &root, paint);
+    report(last, drawn > 0, &root);
     Ok(())
 }
 

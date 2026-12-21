@@ -48,7 +48,7 @@ shellcheck install.sh tools/package.sh
 reason. Ignore an advisory only when it names no defect, or when you can
 show that its defect cannot occur in this program.
 
-One test of `torrent.rs` starts two BitTorrent clients and connects them
+One test of `torrent/seed.rs` starts two BitTorrent clients and connects them
 over the loopback address of the machine. It uses no tracker and no other
 network, and takes about four seconds.
 

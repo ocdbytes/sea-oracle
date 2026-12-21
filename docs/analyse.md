@@ -83,10 +83,11 @@ location that it downloads to, which can be another disk.
 ## The saved list
 
 `analyse` saves the builds that run to `~/.sea-oracle/supported.csv`, with the
-device they were found for. [`download`](download.md) offers the builds of
-that list. The list is for one version of the program: after an update of
-`sea-oracle`, run `analyse` again, because the new version can have other
-models and builds.
+device they were found for. [`download`](download.md) uses that list when
+present, or detects the machine with default settings when there is no list.
+Run `analyse` for the full report or to save custom settings. A saved list
+belongs to one version of the program: after upgrading `sea-oracle`, run
+`analyse` again if a saved list from the previous version exists.
 
 The rules that decide how a build fits are in
 [section 12 of `models.md`](../models.md#12-running-a-model-that-is-larger-than-memory).

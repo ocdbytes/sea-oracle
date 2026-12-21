@@ -29,9 +29,9 @@ use oracle_core::hardware::{Hardware, HardwareError};
 use oracle_core::store::{Device, SavedList};
 
 use super::Result;
-use crate::format::{fit_style, plural, with_causes};
+use crate::format::{fit_status, fit_style, plural, with_causes};
 use crate::paths;
-use crate::style::{Painter, Style};
+use crate::style::{Style, paint};
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
 pub(crate) struct Args {
@@ -76,15 +76,16 @@ pub(crate) struct Args {
 
 impl Args {
     /// Detects the hardware and replaces detected values with given ones.
-    /// Returns it, and whether the options replaced the memory of this
-    /// machine with another, as [`replaced`] says.
+    /// Returns it, and whether its memory is the detected one: false when
+    /// `--ram`, `--vram` or `--shared` is given, so that the report may
+    /// describe another machine than this one. The reserves are settings
+    /// of this machine and do not count.
     ///
     /// # Errors
     ///
     /// Returns an error when the system memory is neither detected nor given.
     fn hardware(&self) -> Result<(Hardware, bool)> {
-        let detected = Hardware::detect();
-        let mut builder = detected.clone();
+        let mut builder = Hardware::detect();
         if let Some(ram) = self.ram {
             builder = builder.ram(ram);
         }
@@ -106,55 +107,29 @@ impl Args {
         let hw = builder.build().map_err(
             |HardwareError::UnknownMemory| "cannot detect the system memory; pass --ram GIB",
         )?;
-        let other = replaced(detected.build().ok().as_ref(), &hw);
-        Ok((hw, other))
+        let detected = self.ram.is_none() && self.vram.is_none() && !self.shared;
+        Ok((hw, detected))
     }
 }
 
-/// Returns true when `hw` has other memory than `detected`, the machine
-/// without the options, so that the report may describe another machine
-/// than this one. The rule is that of the device check of `download`. A
-/// value that an option gives again does not count, and the reserves are
-/// settings of this machine and do not count either. Without a detected
-/// memory, the memory comes from the options.
-fn replaced(detected: Option<&Hardware>, hw: &Hardware) -> bool {
-    detected
-        .is_none_or(|detected| !Device::new(detected, fit::DEFAULT_CONTEXT, true).is_same_as(hw))
-}
-
-/// The heading, the colour and the explanation of one group of the report.
-struct Group {
-    heading: &'static str,
-    style: Style,
-    note: &'static str,
-}
-
-/// Returns the group of the report that lists the builds with `fit`.
-fn group(fit: Fit) -> Group {
-    let (heading, note) = match fit {
-        Fit::Native => ("Runs natively", "The whole build fits in memory."),
-        Fit::TableOnDisk => (
-            "Runs with the lookup table on disk",
-            "The engine reads the model's lookup table from the SSD. The rest fits in memory.",
-        ),
-        Fit::SplitWithRam => (
-            "Runs with experts or layers in system RAM",
-            "The GPU holds part of the build and system RAM holds the rest. Slower.",
-        ),
-        Fit::SsdStreaming => (
-            "Runs with experts streamed from the SSD",
-            "The engine reads expert weights from the SSD while it runs. Slow.",
-        ),
-        Fit::None => (
-            "Does not run",
-            "The smallest build is too large, or no engine loads it on this machine.",
-        ),
+/// Returns the heading and the explanation of the group of the report that
+/// lists the builds with `fit`.
+fn group(fit: Fit) -> (String, &'static str) {
+    let note = match fit {
+        Fit::Native => "The whole build fits in memory.",
+        Fit::TableOnDisk => {
+            "The engine reads the model's lookup table from the SSD. The rest fits in memory."
+        }
+        Fit::SplitWithRam => {
+            "The GPU holds part of the build and system RAM holds the rest. Slower."
+        }
+        Fit::SsdStreaming => "The engine reads expert weights from the SSD while it runs. Slow.",
+        Fit::None => {
+            let note = "The smallest build is too large, or no engine loads it on this machine.";
+            return ("Does not run".to_owned(), note);
+        }
     };
-    Group {
-        heading,
-        style: fit_style(fit),
-        note,
-    }
+    (format!("Runs {}", fit_status(Some(fit)).2), note)
 }
 
 /// Saves the builds that run into the sea-oracle home `home`, and returns
@@ -181,33 +156,26 @@ fn save_list(
 ///
 /// Returns why the list was not saved. The report is printed before, so the
 /// command fails only after it: `download` would use an older list.
-fn print_saved(
-    saved: std::result::Result<(PathBuf, usize), String>,
-    detected: bool,
-    paint: Painter,
-) -> Result<()> {
+fn print_saved(saved: std::result::Result<(PathBuf, usize), String>, detected: bool) -> Result<()> {
     let (path, count) = saved.map_err(|reason| format!("the list was not saved: {reason}"))?;
     let place = if detected { "here" } else { "with this memory" };
     let saved = format!(
         "Saved the {} that {} {place} to {}.",
         plural(count, "build"),
         if count == 1 { "runs" } else { "run" },
-        paths::display(&path, paths::env)
+        paths::display(&path)
     );
-    outln!("{}", paint.paint(Style::DIM, saved));
+    outln!("{}", paint(Style::DIM, saved));
     if !detected {
         let text = "Options set the memory. If it is not the memory of this machine, \
                     `sea-oracle download` needs --any-device.";
-        outln!("{}", paint.paint(Style::DIM, text));
+        outln!("{}", paint(Style::DIM, text));
     }
     if count == 0 {
         return Ok(());
     }
     outln!();
-    outln!(
-        "{}",
-        paint.paint(Style::BOLD, "Next step: download the models")
-    );
+    outln!("{}", paint(Style::BOLD, "Next step: download the models"));
     let commands = [
         ("sea-oracle download", "pick the builds on a screen"),
         (
@@ -219,8 +187,8 @@ fn print_saved(
     for (command, effect) in commands {
         outln!(
             "  {}  {}",
-            paint.paint(Style::CYAN, format!("{command:<32}")),
-            paint.paint(Style::DIM, effect)
+            paint(Style::CYAN, format!("{command:<32}")),
+            paint(Style::DIM, effect)
         );
     }
     Ok(())
@@ -228,10 +196,10 @@ fn print_saved(
 
 /// Formats the description of the machine as lines of label and value.
 ///
-/// `overridden` says that an option replaced a detected memory value, so the
-/// memory shown is not that of the detected machine.
-fn hardware_lines(hw: &Hardware, context: Gib, overridden: bool, paint: Painter) -> Vec<String> {
-    let usable = |size: Gib| paint.paint(Style::BOLD, format!("{size:.1} GiB usable"));
+/// `detected` is false when an option set the memory, so the memory shown
+/// may not be that of this machine.
+fn hardware_lines(hw: &Hardware, context: Gib, detected: bool) -> Vec<String> {
+    let usable = |size: Gib| paint(Style::BOLD, format!("{size:.1} GiB usable"));
     let memory = if hw.is_shared() {
         format!(
             "{:.1} GiB shared by CPU and GPU, {} by a model",
@@ -280,20 +248,17 @@ fn hardware_lines(hw: &Hardware, context: Gib, overridden: bool, paint: Painter)
     } else {
         "--reserve and --context"
     };
-    let hint = paint.paint(
+    let hint = paint(
         Style::DIM,
         format!("          Change these with {options}, each in GiB."),
     );
-    let machine = if overridden {
-        format!("{} (memory set by options)", hw.name())
-    } else {
+    let machine = if detected {
         hw.name().to_owned()
+    } else {
+        format!("{} (memory set by options)", hw.name())
     };
     let line = |label: &str, value: String| {
-        format!(
-            "{}  {value}",
-            paint.paint(Style::DIM, format!("{label:<8}"))
-        )
+        format!("{}  {value}", paint(Style::DIM, format!("{label:<8}")))
     };
     vec![
         line("Machine", machine),
@@ -306,11 +271,14 @@ fn hardware_lines(hw: &Hardware, context: Gib, overridden: bool, paint: Painter)
 
 /// Returns why the build of an assessment does not run, or `None` when it runs.
 fn reason(assessment: &Assessment<'_>) -> Option<&'static str> {
-    match assessment.fit() {
-        Fit::Native | Fit::TableOnDisk | Fit::SplitWithRam | Fit::SsdStreaming => None,
-        _ if assessment.is_loadable() => Some("too large for the memory of this machine"),
-        _ => Some("no engine loads this file on this machine"),
+    if assessment.fit() != Fit::None {
+        return None;
     }
+    Some(if assessment.is_loadable() {
+        "too large for the memory of this machine"
+    } else {
+        "no engine loads this file on this machine"
+    })
 }
 
 /// Formats one assessment as the two lines of the report.
@@ -318,20 +286,20 @@ fn reason(assessment: &Assessment<'_>) -> Option<&'static str> {
 /// The first line has the repo id, followed by the engines, or by the reason
 /// when the build does not run. The second line has the file size, the memory
 /// the build occupies when it runs, and the file name.
-fn model_lines(assessment: &Assessment<'_>, paint: Painter) -> [String; 2] {
+fn model_lines(assessment: &Assessment<'_>) -> [String; 2] {
     let (model, build) = (assessment.model(), assessment.build());
     let mark = if model.is_essential() {
-        paint.paint(Style::YELLOW, "*")
+        paint(Style::YELLOW, "*")
     } else {
         " ".to_owned()
     };
     let reason = reason(assessment);
-    let mut first = format!("  {mark} {}", paint.paint(Style::BOLD, model.id()));
+    let mut first = format!("  {mark} {}", paint(Style::BOLD, model.id()));
     if let Some(reason) = reason {
-        first.push_str(&paint.paint(Style::DIM, format!("  {reason}")));
+        first.push_str(&paint(Style::DIM, format!("  {reason}")));
     } else if !assessment.engines().is_empty() {
         let names: Vec<&str> = assessment.engines().iter().map(|e| e.name()).collect();
-        first.push_str(&paint.paint(Style::DIM, format!("  [{}]", names.join(", "))));
+        first.push_str(&paint(Style::DIM, format!("  [{}]", names.join(", "))));
     }
 
     let mut second = format!("      {:>6.1} GiB file   ", build.size());
@@ -342,48 +310,45 @@ fn model_lines(assessment: &Assessment<'_>, paint: Painter) -> [String; 2] {
         };
         second.push_str(&format!("{memory:<20}  "));
     }
-    second.push_str(&paint.paint(Style::DIM, build.file()));
+    second.push_str(&paint(Style::DIM, build.file()));
     if assessment.exceeds_disk() {
-        second.push_str(&paint.paint(Style::RED, "  not enough free disk"));
+        second.push_str(&paint(Style::RED, "  not enough free disk"));
     }
     [first, second]
 }
 
 /// Prints the report: the machine, then one group of models per fit.
+///
+/// `all` says that the models that do not run are listed too.
 fn print_report(
     hw: &Hardware,
     context: Gib,
     assessments: &[Assessment<'_>],
-    options: &Args,
-    other: bool,
-    paint: Painter,
+    all: bool,
+    detected: bool,
 ) {
-    for line in hardware_lines(hw, context, other, paint) {
+    for line in hardware_lines(hw, context, detected) {
         outln!("{line}");
     }
     for fit in Fit::ALL {
-        let Group {
-            heading,
-            style,
-            note,
-        } = group(fit);
+        let (heading, note) = group(fit);
         let models: Vec<_> = assessments.iter().filter(|a| a.fit() == fit).collect();
         outln!(
             "\n{}  {}",
-            paint.paint(style, heading),
-            paint.paint(Style::DIM, plural(models.len(), "model"))
+            paint(fit_style(fit), heading),
+            paint(Style::DIM, plural(models.len(), "model"))
         );
         if models.is_empty() {
             continue;
         }
-        outln!("{}", paint.paint(Style::DIM, note));
-        if fit == Fit::None && !options.all {
-            outln!("{}", paint.paint(Style::DIM, "Pass --all to list them."));
+        outln!("{}", paint(Style::DIM, note));
+        if fit == Fit::None && !all {
+            outln!("{}", paint(Style::DIM, "Pass --all to list them."));
             continue;
         }
         outln!();
         for assessment in models {
-            for line in model_lines(assessment, paint) {
+            for line in model_lines(assessment) {
                 outln!("{line}");
             }
         }
@@ -396,7 +361,7 @@ fn print_report(
     ];
     outln!();
     for line in legend {
-        outln!("{}", paint.paint(Style::DIM, line));
+        outln!("{}", paint(Style::DIM, line));
     }
 }
 
@@ -405,19 +370,18 @@ fn print_report(
 /// # Errors
 ///
 /// Returns an error for undetectable memory or a malformed catalogue.
-pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
-    let (hw, other) = args.hardware()?;
+pub(crate) fn run(args: &Args) -> Result<()> {
+    let (hw, detected) = args.hardware()?;
     let catalogue = Catalogue::load()?;
     let context = args.context.unwrap_or(fit::DEFAULT_CONTEXT);
     let assessments = fit::assess(&catalogue, &hw, context);
-    let detected = !other;
     // Saved before the report is printed: a reader of the output that stops
     // early, as `head` does, ends the program at the next line.
-    let home = paths::oracle_home(paths::env);
+    let home = paths::oracle_home();
     let saved = save_list(home.as_deref(), &hw, context, &assessments, detected);
-    print_report(&hw, context, &assessments, args, other, paint);
+    print_report(&hw, context, &assessments, args.all, detected);
     outln!();
-    print_saved(saved, detected, paint)
+    print_saved(saved, detected)
 }
 
 #[cfg(test)]
@@ -458,37 +422,6 @@ mod tests {
         assert!(parse::<Args>("--shared --vram 8").is_err());
     }
 
-    #[test]
-    fn a_reserve_is_a_setting_and_a_memory_size_describes_another_machine() {
-        let mac = || {
-            Hardware::builder()
-                .name("Mac")
-                .ram(Gib::new(24.0))
-                .apple_silicon(true)
-        };
-        let here = mac().build().unwrap();
-        // The same memory, given again, and another reserve: this machine.
-        assert!(!replaced(
-            Some(&here),
-            &mac().ram(Gib::new(24.0)).build().unwrap()
-        ));
-        assert!(!replaced(Some(&here), &mac().shared(true).build().unwrap()));
-        assert!(!replaced(
-            Some(&here),
-            &mac().reserve(Gib::new(4.0)).build().unwrap()
-        ));
-        // Other memory, a GPU of its own, or no detected memory: another one.
-        assert!(replaced(
-            Some(&here),
-            &mac().ram(Gib::new(64.0)).build().unwrap()
-        ));
-        assert!(replaced(
-            Some(&here),
-            &mac().vram(Gib::new(24.0)).build().unwrap()
-        ));
-        assert!(replaced(None, &here));
-    }
-
     fn report(builds: &str, disk: f64) -> Vec<[String; 2]> {
         let rows: String = builds.lines().map(|row| format!("{row},rev\n")).collect();
         let catalogue = fixtures::catalogue(
@@ -506,7 +439,7 @@ mod tests {
             .unwrap();
         fit::assess(&catalogue, &hw, fit::DEFAULT_CONTEXT)
             .iter()
-            .map(|a| model_lines(a, fixtures::plain()))
+            .map(|a| model_lines(a))
             .collect()
     }
 
@@ -540,9 +473,8 @@ mod tests {
             .vram(Gib::new(24.0))
             .build()
             .unwrap();
-        let paint = fixtures::plain();
-        let detected = hardware_lines(&hw, fit::DEFAULT_CONTEXT, false, paint);
-        let given = hardware_lines(&hw, fit::DEFAULT_CONTEXT, true, paint);
+        let detected = hardware_lines(&hw, fit::DEFAULT_CONTEXT, true);
+        let given = hardware_lines(&hw, fit::DEFAULT_CONTEXT, false);
         assert_eq!(detected[0], "Machine   Test CPU");
         assert_eq!(given[0], "Machine   Test CPU (memory set by options)");
         assert_eq!(
@@ -568,7 +500,7 @@ mod tests {
                 None => builder,
             };
             let hw = builder.build().unwrap();
-            hardware_lines(&hw, fit::DEFAULT_CONTEXT, true, fixtures::plain())
+            hardware_lines(&hw, fit::DEFAULT_CONTEXT, true)
         };
         let (weak_gpu, no_gpu) = (lines(Some(0.5)), lines(None));
         assert_eq!(

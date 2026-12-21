@@ -37,7 +37,7 @@ use super::{Result, command_for, failed_files, load_record, needs_login, obtain_
 use crate::format::{file_size, fit_status, gib, plural, with_causes};
 use crate::paths;
 use crate::progress::Meter;
-use crate::style::{Painter, Style};
+use crate::style::{Style, paint};
 use crate::terminal::confirm;
 
 #[derive(Debug, Default, PartialEq, clap::Args)]
@@ -130,7 +130,7 @@ fn why(reason: Unreachable) -> String {
 /// The files that are not on disk with their recorded size are counted and
 /// not listed, because an interrupted download can leave many. `verify`
 /// lists them. `root` is the location, which the advice names.
-fn describe(changes: &[Change], listing: &Listing, root: &Path, paint: Painter) -> Vec<String> {
+fn describe(changes: &[Change], listing: &Listing, root: &Path) -> Vec<String> {
     let missing = changes
         .iter()
         .filter(|change| change.kind() == Kind::Missing)
@@ -143,11 +143,7 @@ fn describe(changes: &[Change], listing: &Listing, root: &Path, paint: Painter) 
         if missing == 1 { "it" } else { "them" }
     );
     let head = |style: Style, state: &str, rest: String| {
-        format!(
-            "  {}{}",
-            paint.paint(style, state),
-            paint.paint(Style::DIM, rest)
-        )
+        format!("  {}{}", paint(style, state), paint(Style::DIM, rest))
     };
     let mut lines = vec![match Status::of(changes) {
         Status::UpToDate => head(Style::GREEN, "up to date", String::new()),
@@ -204,8 +200,8 @@ fn describe(changes: &[Change], listing: &Listing, root: &Path, paint: Painter) 
 fn machine() -> Option<(Hardware, Gib)> {
     let detected = Hardware::detect();
     let hw = detected.clone().build().ok()?;
-    let saved = paths::oracle_home(paths::env)
-        .and_then(|home| SavedList::load(&paths::saved_list(&home)).ok());
+    let saved =
+        paths::oracle_home().and_then(|home| SavedList::load(&paths::saved_list(&home)).ok());
     match saved {
         Some(list) if list.device().is_same_as(&hw) => {
             let device = list.device();
@@ -263,7 +259,7 @@ fn fit_warning(
 ///
 /// Returns an error when the catalogue cannot be loaded, a file cannot be
 /// read, or a path that Hugging Face lists is not safe.
-fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan>, Tally)> {
+fn check(installed: &Installed, root: &Path) -> Result<(Vec<Plan>, Tally)> {
     let builds = installed.builds();
     let mut repos: Vec<&str> = Vec::new();
     for build in &builds {
@@ -279,8 +275,8 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
     );
     outln!(
         "{}{}\n",
-        paint.paint(Style::DIM, "Checking  "),
-        paint.paint(Style::BOLD, text)
+        paint(Style::DIM, "Checking  "),
+        paint(Style::BOLD, text)
     );
     let listings = update::listings(&repos);
     let catalogue = Catalogue::load()?;
@@ -292,8 +288,8 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
         let (model, build_file) = (build[0].model(), build[0].build_file());
         outln!(
             "{}  {}",
-            paint.paint(Style::BOLD, model),
-            paint.paint(Style::DIM, build_file)
+            paint(Style::BOLD, model),
+            paint(Style::DIM, build_file)
         );
         let listing = repos
             .iter()
@@ -311,12 +307,12 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
                         .unwrap_or(Unreachable::NoAnswer)
                 });
                 let text = format!("not reachable: {}", why(reason));
-                outln!("  {}", paint.paint(Style::RED, text));
+                outln!("  {}", paint(Style::RED, text));
                 continue;
             }
         };
         let changes = update::compare(build, listing, root)?;
-        for line in describe(&changes, listing, root, paint) {
+        for line in describe(&changes, listing, root) {
             outln!("{line}");
         }
         tally.missing += changes
@@ -335,7 +331,7 @@ fn check(installed: &Installed, root: &Path, paint: Painter) -> Result<(Vec<Plan
                     fit_warning(&catalogue, machine, (model, build_file), (before, after))
                 });
                 if let Some(warning) = warning {
-                    outln!("    {}", paint.paint(Style::YELLOW, warning));
+                    outln!("    {}", paint(Style::YELLOW, warning));
                 }
                 plans.push(Plan {
                     model: model.to_owned(),
@@ -371,7 +367,6 @@ fn execute(
     token: Option<&Token>,
     root: &Path,
     installed: &mut Installed,
-    paint: Painter,
 ) -> Result<(usize, usize, bool)> {
     let total: usize = plans.iter().map(|plan| plan.transfers.len()).sum();
     let bytes: u64 = plans
@@ -382,17 +377,16 @@ fn execute(
     let mut meter = Meter::new(bytes);
     let (mut number, mut fetched, mut failed, mut login) = (0, 0, 0, false);
     for plan in plans {
-        outln!("{}", paint.paint(Style::BOLD, &plan.model));
+        outln!("{}", paint(Style::BOLD, &plan.model));
         for transfer in &plan.transfers {
             number += 1;
             outln!(
                 "  {} {}  {}",
-                paint.paint(Style::DIM, format!("[{number}/{total}]")),
+                paint(Style::DIM, format!("[{number}/{total}]")),
                 transfer.path(),
-                paint.paint(Style::DIM, file_size(transfer.bytes()))
+                paint(Style::DIM, file_size(transfer.bytes()))
             );
-            let result =
-                download::replace(transfer, token, |progress| meter.report(progress, paint));
+            let result = download::replace(transfer, token, |progress| meter.report(progress));
             // A file that failed counts with 0 bytes.
             meter.finish(if result.is_ok() { transfer.bytes() } else { 0 });
             match result {
@@ -403,7 +397,7 @@ fn execute(
                     } else {
                         "done, Git blob id verified"
                     };
-                    outln!("  {}", paint.paint(Style::GREEN, text));
+                    outln!("  {}", paint(Style::GREEN, text));
                     installed.record(
                         &plan.model,
                         &plan.build_file,
@@ -420,7 +414,7 @@ fn execute(
                     failed += 1;
                     login |= needs_login(&error);
                     let reason = with_causes(&error);
-                    outln!("  {} {reason}", paint.paint(Style::RED, "failed:"));
+                    outln!("  {} {reason}", paint(Style::RED, "failed:"));
                 }
             }
         }
@@ -436,13 +430,13 @@ fn execute(
 /// read or written, a build could not be checked, the location has too
 /// little free space or cannot hold a file of the size of a new file, the
 /// token is refused or a file failed.
-pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
+pub(crate) fn run(args: &Args) -> Result<()> {
     let root = args.location.path()?;
-    let Some(installed) = load_record(&root, paint)? else {
+    let Some(installed) = load_record(&root)? else {
         return Ok(());
     };
     curl::check()?;
-    let (plans, tally) = check(&installed, &root, paint)?;
+    let (plans, tally) = check(&installed, &root)?;
     outln!(
         "\n{} changed, {} up to date, {} incomplete, {} removed upstream, {} not reachable.",
         tally.changed,
@@ -487,10 +481,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
             return tally.problems(&root);
         }
     }
-    let token = args
-        .with_hf_token
-        .then(|| obtain_token(paint))
-        .transpose()?;
+    let token = args.with_hf_token.then(obtain_token).transpose()?;
     // The record is read again under the lock: another command may have changed
     // it.
     let _lock = installed::lock(&root)?;
@@ -505,7 +496,7 @@ pub(crate) fn run(args: &Args, paint: Painter) -> Result<()> {
                 .into(),
         );
     }
-    let (fetched, failed, login) = execute(&plans, token.as_ref(), &root, &mut installed, paint)?;
+    let (fetched, failed, login) = execute(&plans, token.as_ref(), &root, &mut installed)?;
     outln!("\n{fetched} fetched and checked, {failed} failed.");
     if failed > 0 {
         let note = "The old files of the failed lines are still in place. ";
@@ -586,14 +577,10 @@ mod tests {
             .record("pub/model", "whole repo", &recorded)
             .unwrap();
         let build = &installed.builds()[0];
-        let paint = fixtures::plain();
         let lines = |files: &[&str]| {
             let listing = listing(files);
             let changes = update::compare(build, &listing, &root).unwrap();
-            (
-                Status::of(&changes),
-                describe(&changes, &listing, &root, paint),
-            )
+            (Status::of(&changes), describe(&changes, &listing, &root))
         };
 
         let weights = large("model.safetensors", 3 << 30, "aa");

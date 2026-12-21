@@ -21,7 +21,7 @@ use oracle_core::installed::Installed;
 
 use crate::format::{gib, plural};
 use crate::paths;
-use crate::style::{Painter, Style};
+use crate::style::{Style, paint};
 use crate::terminal::read_secret;
 
 /// The result of a command. `main` prints the error with its causes.
@@ -39,18 +39,19 @@ pub(crate) enum Command {
 
     /// Download model builds, by BitTorrent or from Hugging Face
     ///
-    /// Run `sea-oracle analyse` first: it saves the builds that this machine
-    /// runs. Without --essential, --supported or --all, a screen opens where
-    /// you pick the builds and the download location. A large file comes by
-    /// BitTorrent first when a torrent mirror holds it, and from Hugging
-    /// Face otherwise. On a terminal, a screen shows the progress.
+    /// Uses a saved analysis when present and detects this machine otherwise.
+    /// Without --essential, --supported or --all, pick the builds and the
+    /// download location on a screen. Review the plan before starting.
+    /// A large file comes by BitTorrent first when a mirror holds it, and
+    /// from Hugging Face otherwise. On a terminal, a screen shows progress.
     Download(download::Args),
 
     /// Check downloaded files against the sizes and SHA-256 of their record
     ///
     /// Checks every file that `download` or `update` recorded in the
     /// download location. `download` checks a file when it fetches it. Use
-    /// this command to check the files again later. It only reads.
+    /// this command to check the files again later. It only reads unless
+    /// you pass --repair to fetch replacements for failed files.
     Verify(verify::Args),
 
     /// Fetch the files of downloaded builds that changed on Hugging Face
@@ -69,18 +70,18 @@ pub(crate) enum Command {
     Seed(seed::Args),
 }
 
-/// Runs `command`, and styles its output with `paint`.
+/// Runs `command`.
 ///
 /// # Errors
 ///
 /// Returns the error of the command.
-pub(crate) fn run(command: &Command, paint: Painter) -> Result<()> {
+pub(crate) fn run(command: &Command) -> Result<()> {
     match command {
-        Command::Analyse(args) => analyse::run(args, paint),
-        Command::Download(args) => download::run(args, paint),
-        Command::Verify(args) => verify::run(args, paint),
-        Command::Update(args) => update::run(args, paint),
-        Command::Seed(args) => seed::run(args, paint),
+        Command::Analyse(args) => analyse::run(args),
+        Command::Download(args) => download::run(args),
+        Command::Verify(args) => verify::run(args),
+        Command::Update(args) => update::run(args),
+        Command::Seed(args) => seed::run(args),
     }
 }
 
@@ -88,16 +89,23 @@ pub(crate) fn run(command: &Command, paint: Painter) -> Result<()> {
 /// advice: `sea-oracle download --dir LOCATION`, with the location as one
 /// word of the shell.
 pub(crate) fn command_for(command: &str, root: &Path) -> String {
-    let dir = paths::display(root, paths::env);
-    let plain = dir
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c));
-    let dir = if plain {
-        dir
+    format!(
+        "sea-oracle {command} --dir {}",
+        shell_word(&paths::display(root))
+    )
+}
+
+/// Quotes a shell argument for a command we show but do not run.
+fn shell_word(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c))
+    {
+        text.to_owned()
     } else {
-        format!("'{}'", dir.replace('\'', r"'\''"))
-    };
-    format!("sea-oracle {command} --dir {dir}")
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// Returns why the location `root` cannot be used when something other than
@@ -106,7 +114,7 @@ pub(crate) fn not_a_folder(root: &Path) -> Option<String> {
     (root.exists() && !root.is_dir()).then(|| {
         format!(
             "the location {} is a file and not a folder; choose a folder with --dir or --disk",
-            paths::display(root, paths::env)
+            paths::display(root)
         )
     })
 }
@@ -126,22 +134,22 @@ const NO_RECORD: &str = "No downloaded build is recorded there. `sea-oracle down
 ///
 /// Returns an error when the location is not a folder, and when the record
 /// is there and cannot be read.
-pub(crate) fn load_record(root: &Path, paint: Painter) -> Result<Option<Installed>> {
+pub(crate) fn load_record(root: &Path) -> Result<Option<Installed>> {
     if let Some(problem) = not_a_folder(root) {
         return Err(problem.into());
     }
     if !root.is_dir() {
         return Err(format!(
             "the location {} is not there; `sea-oracle download` creates it",
-            paths::display(root, paths::env)
+            paths::display(root)
         )
         .into());
     }
     let installed = Installed::load(root)?;
     outln!(
         "{}{}",
-        paint.paint(Style::DIM, "Location  "),
-        paths::display(root, paths::env)
+        paint(Style::DIM, "Location  "),
+        paths::display(root)
     );
     if installed.files().is_empty() {
         outln!("{NO_RECORD}");
@@ -188,7 +196,7 @@ pub(crate) fn failed_files(failed: usize, total: usize, login: bool, note: &str)
 /// # Errors
 ///
 /// Returns an error when no token is given or Hugging Face refuses it.
-pub(crate) fn obtain_token(paint: Painter) -> Result<Token> {
+pub(crate) fn obtain_token() -> Result<Token> {
     let read = |path: &Path| std::fs::read_to_string(path).ok();
     let (token, source) = match Token::detect(paths::env, read) {
         Some(token) => (token, "Using your Hugging Face login."),
@@ -203,7 +211,7 @@ pub(crate) fn obtain_token(paint: Painter) -> Result<Token> {
     if !hub::token_is_accepted(&token)? {
         return Err("Hugging Face did not accept the token".into());
     }
-    outln!("{}", paint.paint(Style::DIM, source));
+    outln!("{}", paint(Style::DIM, source));
     Ok(token)
 }
 
@@ -264,14 +272,13 @@ mod tests {
 
     #[test]
     fn a_location_that_is_not_a_folder_is_an_error_and_not_an_empty_record() {
-        let paint = Painter::stdout(clap::ColorChoice::Never);
         let missing = crate::fixtures::temp("no-location");
-        let error = load_record(&missing, paint).unwrap_err().to_string();
+        let error = load_record(&missing).unwrap_err().to_string();
         assert!(error.contains("is not there"), "{error}");
         // A file in its place is named as a file: `download` cannot create
         // the folder there.
         std::fs::write(&missing, b"").unwrap();
-        let error = load_record(&missing, paint).unwrap_err().to_string();
+        let error = load_record(&missing).unwrap_err().to_string();
         std::fs::remove_file(&missing).unwrap();
         assert!(error.contains("is a file and not a folder"), "{error}");
     }

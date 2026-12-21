@@ -14,7 +14,7 @@
 //! no torrent with a seeder.
 //!
 //! A magnet link holds the info-hash and the trackers of a torrent, and not
-//! its file list. `torrent.rs` asks peers for the file list, and finds the
+//! its file list. The `torrent` module asks peers for the file list, and finds the
 //! wanted files in it by path and size.
 //!
 //! The index is not trusted. A file gets its name only when the downloaded

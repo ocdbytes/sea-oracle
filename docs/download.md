@@ -1,23 +1,23 @@
 # `sea-oracle download`
 
 Downloads builds: by BitTorrent when a torrent mirror holds the files, and
-from Hugging Face otherwise. Run [`analyse`](analyse.md) first: it saves the
-builds that this machine runs.
+from Hugging Face otherwise. Run `sea-oracle download` to start: it detects
+this machine if you haven't run [`analyse`](analyse.md). Use `analyse` for a
+full report or to save custom memory settings.
 
 ## The selection screen
 
 Without `--essential`, `--supported` or `--all`, a screen opens. It lists
 every build in three groups: the essential models that run, the other models
-that run, and the models that do not run. You select builds, filter by use
-case and change the download location. The lines under the list describe the
-build under the cursor.
+that run, and the models that do not run. The selection starts empty. The lines
+under the list describe the build under the cursor.
 
 ```text
  sea-oracle download  for Apple M4 Pro, 24.0 GiB shared by CPU and GPU
  Location  ~/.sea-oracle/models  106.7 GiB free
  Selected  4 builds, 63.8 GiB
- Use case  [all]  security   coding
- ──────────────────────────────────────────────────────────────────────────────
+ Use case  [all]  security   coding   f fits in memory: off
+ Search    no filter
        MODEL                                            SIZE  HOW IT RUNS
  Essential models that run  4 of 4 selected
  > [x] JonathanColetti/Qwen3.8-27B-Uncensored-G…    14.0 GiB  runs natively
@@ -32,28 +32,36 @@ build under the cursor.
  Model  essential · uncensored · 2109 likes (fetched just now)
  Trust  credibility high · publisher not verified
  ──────────────────────────────────────────────────────────────────────────────
- Up/Down move   Space select   Enter download   q quit
- e essential   s supported   a all   n none   u use case   l location
+ Up/Down move  Space toggle build  Enter review  / search  q quit
+ Shown: e essential  s supported  a all  │ n clear all  u case  l folder
 ```
 
 A window of 100 columns or more also shows the file name of each build.
 
-When the selection does not fit on the location, Enter keeps the screen open
-and the `Selected` line says why. Deselect builds, or press `l` for another
-location.
+- Press `/` to search repo and file names, ignoring case. Enter keeps the
+  search; Esc cancels your edits. Submit an empty search to clear it.
+- Press `f` to show only builds that fit fully in memory (`runs natively`).
+  Filters keep your selections; `Selected` counts those that are hidden.
+- Press Space to toggle one build. The `e`, `s` and `a` presets apply to shown
+  builds only; `n` clears the whole selection.
+- Press Enter to review the selected builds, estimated remaining bytes,
+  destination, gated repos and how the transfer uses BitTorrent. The
+  transfer starts only after you confirm (or pass `--yes`). Declining goes
+  back to the picker with the selection intact. If the disk cannot hold
+  the selection, the picker shows why; deselect builds or press `l` to
+  change the destination.
 
-Before the screen opens, the command asks Hugging Face for the current likes
-and download counts of the models, at most once an hour and without a token.
-The credibility on the screen is computed from them. When Hugging Face does
-not answer, the screen shows older numbers and names their source. These
-numbers never decide which files are downloaded or which SHA-256 is accepted.
+The picker starts with cached or built-in popularity counts. If the cache is
+missing or at least an hour old, the picker refreshes it in the background
+from Hugging Face without a token. `--dry-run` reads only existing numbers.
+Popularity never decides which files are downloaded or which SHA-256 is accepted.
 
 ## Options
 
 | Option | Effect |
 |---|---|
-| `--essential` | Download the essential models of the saved list. |
-| `--supported` | Download every model of the saved list. |
+| `--essential` | Download the essential models that run. |
+| `--supported` | Download every model that runs. |
 | `--all` | Download every model of the catalogue, also those that do not run. |
 | `--usecase WHAT` | `security`, `coding` or `all` (the default). |
 | `--dir PATH` | Download location. Default: `~/.sea-oracle/models`. |
@@ -75,23 +83,30 @@ numbers never decide which files are downloaded or which SHA-256 is accepted.
   of the catalogue. Data with another SHA-256 is removed and reported.
 - **Stop and continue.** You can stop a download at any time. Run
   `sea-oracle download` again: it names the builds of the stopped download
-  and asks `Continue it? [Y/n]`. A download into that location that still
-  runs is not offered. With yes it continues them without the
-  selection screen, also when you ran `analyse` again since; complete files
-  are skipped and partial files are continued. With no, it is not offered
-  again. Pass `--dir` or `--disk` when the download did not go to the
+  and asks `Review this download? [Y/n]`. A running download is not offered.
+  Answer yes to see the plan, then confirm to continue without the picker.
+  Complete files are skipped and partial files continue, even if you ran
+  `analyse` again. Answer no to the review offer to dismiss the stopped
+  download; declining the final confirmation keeps it for next time.
+  Pass `--dir` or `--disk` when the download did not go to the
   default location or to the location of your last download. A build that
   this version's catalogue no longer has is left out, and the command says
   so.
 - **Space.** The command stops before it fetches when the location has too
   little free space for what is still to fetch, or when it is on a FAT file
   system and a file has 4 GiB or more.
-- **One at a time.** Only one `download` or `update` writes to a location.
+- **One at a time.** Only one `download`, `update` or `verify --repair` writes
+  to a location.
 - **Failures.** A failed file has its reason on its line, and the download
   goes on with the next file. A transfer without data for 120 seconds is
   stopped; the next run continues it.
 - **Record.** The command writes `installed.csv` into the location.
   [`verify`](verify.md), `update` and `seed` read it.
+- **Afterward.** A successful download shows each model's local file or
+  folder. When a named GGUF build fits in memory with llama.cpp, it also
+  prints a `llama-cli` example with a 2,048-token context. Install
+  [llama.cpp](https://github.com/ggml-org/llama.cpp) separately. Other builds
+  list compatible engines when known. `sea-oracle` never runs the model.
 - **`curl`** does the transfers and must be version 7.75 or newer. It does
   not read `~/.curlrc`; a proxy comes from the environment, such as
   `https_proxy`.

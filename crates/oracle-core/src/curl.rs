@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::Watch;
@@ -139,6 +141,75 @@ pub(crate) fn output(config: &str) -> Result<std::process::Output, DownloadError
     let output = child.wait_with_output();
     forget(id);
     output.map_err(DownloadError::CurlMissing)
+}
+
+/// A read-only request whose output can be collected without blocking the
+/// caller. Dropping it stops and reaps curl.
+#[derive(Debug)]
+pub(crate) struct BackgroundOutput {
+    child: Option<Child>,
+    reader: Option<JoinHandle<std::io::Result<Vec<u8>>>>,
+}
+
+impl BackgroundOutput {
+    pub(crate) fn start(config: &str) -> Result<Self, DownloadError> {
+        let mut child = spawn(config)?;
+        let Some(mut stdout) = child.stdout.take() else {
+            unreachable!("curl was spawned with piped stdout");
+        };
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        Ok(Self {
+            child: Some(child),
+            reader: Some(reader),
+        })
+    }
+
+    pub(crate) fn poll(&mut self) -> Poll<Option<Vec<u8>>> {
+        let Some(child) = &mut self.child else {
+            return Poll::Ready(None);
+        };
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished())
+        {
+            return Poll::Pending;
+        }
+        match child.try_wait() {
+            Ok(None) => Poll::Pending,
+            Ok(Some(_)) => {
+                forget(child.id());
+                self.child = None;
+                Poll::Ready(
+                    self.reader
+                        .take()
+                        .and_then(|reader| reader.join().ok()?.ok()),
+                )
+            }
+            Err(_) => {
+                self.stop();
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            forget(child.id());
+        }
+    }
+}
+
+impl Drop for BackgroundOutput {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Runs `curl` with `config` on standard input and calls `tick` about four

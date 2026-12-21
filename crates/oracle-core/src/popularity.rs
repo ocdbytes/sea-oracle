@@ -4,16 +4,16 @@
 //! selection screen of `download` shows the likes and the credibility of a
 //! model, so this module reads the numbers again:
 //!
-//! - [`current`] returns the numbers of the models of a catalogue. It uses
-//!   the numbers saved on this machine while they are younger than
-//!   [`MAX_AGE`], and asks Hugging Face otherwise.
-//! - [`Catalogue::with_popularity`] puts the numbers into a catalogue.
+//! - [`Popularity::load`] reads the cached numbers without a network request.
+//! - [`Refresh`] asks Hugging Face in the background when the cache is old.
+//!   The results are for display only and do not modify the catalogue.
 //!
 //! Only likes and all-time downloads are fetched, and no token is sent. A
 //! fetch that fails never stops a command: the caller keeps the numbers it
 //! has. `models.md` section 13.9 gives the rules and their basis.
 
 use std::path::Path;
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -63,7 +63,7 @@ impl Popularity {
     }
 
     /// Returns true while the numbers are younger than [`MAX_AGE`].
-    fn is_fresh(&self) -> bool {
+    pub fn is_fresh(&self) -> bool {
         // A time in the future means the clock was changed. The numbers
         // are then fetched again.
         self.fetched.elapsed().is_ok_and(|age| age < MAX_AGE)
@@ -72,7 +72,7 @@ impl Popularity {
     /// Reads the numbers saved at `path`. Their age is the age of the file.
     ///
     /// Returns `None` when the file is missing or does not hold numbers.
-    fn load(path: &Path) -> Option<Self> {
+    pub fn load(path: &Path) -> Option<Self> {
         let fetched = std::fs::metadata(path).ok()?.modified().ok()?;
         let text = std::fs::read_to_string(path).ok()?;
         let numbers = csv::read(FILE, &text)
@@ -125,11 +125,8 @@ fn parse(text: &str) -> Vec<(String, u64, u64)> {
         .collect()
 }
 
-/// Asks Hugging Face for the numbers of every model of `catalogue`.
-///
-/// Returns `None` when no model was answered: `curl` is missing, the machine
-/// is offline, or Hugging Face refuses the requests.
-fn fetch(catalogue: &Catalogue) -> Option<Popularity> {
+/// Builds the request for the numbers of every model of `catalogue`.
+fn request(catalogue: &Catalogue) -> String {
     // `globoff` keeps `curl` from reading the brackets as a range.
     let mut config = format!(
         "silent\ngloboff\nparallel\nparallel-max = {PARALLEL}\n\
@@ -142,50 +139,52 @@ fn fetch(catalogue: &Catalogue) -> Option<Popularity> {
         );
         config.push_str(&format!("url = {}\n", curl::quoted(&url)));
     }
-    let output = curl::output(&config).ok()?;
-    let mut numbers = parse(&String::from_utf8_lossy(&output.stdout));
-    numbers.retain(|(id, ..)| catalogue.model(id).is_some());
-    (!numbers.is_empty()).then(|| Popularity {
-        numbers,
-        fetched: SystemTime::now(),
-    })
+    config
 }
 
-/// Applies the rule of [`current`] to the numbers saved at `path`.
-///
-/// `fetch` asks Hugging Face. It is a parameter so that the rule is tested
-/// without a network.
-fn resolve(path: &Path, fetch: impl FnOnce() -> Option<Popularity>) -> Option<Popularity> {
-    let saved = Popularity::load(path);
-    if saved.as_ref().is_some_and(Popularity::is_fresh) {
-        return saved;
-    }
-    match fetch() {
-        Some(live) => {
-            // A failed save costs one more fetch on the next run.
-            let _ = live.save(path);
-            Some(live)
+/// An optional background read of current popularity numbers. Dropping it
+/// cancels an unfinished request.
+#[derive(Debug)]
+pub struct Refresh<'a> {
+    request: curl::BackgroundOutput,
+    catalogue: &'a Catalogue,
+    path: &'a Path,
+}
+
+impl<'a> Refresh<'a> {
+    /// Starts a request when `cached` is missing or too old.
+    pub fn start(
+        catalogue: &'a Catalogue,
+        path: &'a Path,
+        cached: Option<&Popularity>,
+    ) -> Option<Self> {
+        if cached.is_some_and(Popularity::is_fresh) {
+            return None;
         }
-        None => saved,
+        Some(Self {
+            request: curl::BackgroundOutput::start(&request(catalogue)).ok()?,
+            catalogue,
+            path,
+        })
     }
-}
 
-/// Returns the current numbers of the models of `catalogue`.
-///
-/// The numbers saved at `path` are returned while they are younger than
-/// [`MAX_AGE`]. Otherwise Hugging Face is asked, and its answers replace the
-/// saved numbers. `on_fetch` is called before that, because the requests can
-/// take seconds. When Hugging Face answers for no model, the saved numbers
-/// are returned at any age.
-///
-/// Returns `None` when there are no numbers at all. The caller then keeps
-/// the numbers of the catalogue, as it does for each model that is missing
-/// from the result.
-pub fn current(catalogue: &Catalogue, path: &Path, on_fetch: impl FnOnce()) -> Option<Popularity> {
-    resolve(path, || {
-        on_fetch();
-        fetch(catalogue)
-    })
+    /// Returns and caches the new numbers once available. An unavailable or
+    /// empty response leaves the existing cache untouched.
+    pub fn poll(&mut self) -> Poll<Option<Popularity>> {
+        self.request.poll().map(|bytes| {
+            let mut numbers = parse(&String::from_utf8_lossy(&bytes?));
+            numbers.retain(|(id, ..)| self.catalogue.model(id).is_some());
+            if numbers.is_empty() {
+                return None;
+            }
+            let live = Popularity {
+                numbers,
+                fetched: SystemTime::now(),
+            };
+            let _ = live.save(self.path);
+            Some(live)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -222,57 +221,48 @@ mod tests {
     }
 
     #[test]
-    fn saved_numbers_are_used_while_fresh_and_when_the_fetch_fails() {
+    fn the_cache_supplies_fresh_or_stale_numbers_without_a_request() {
         let folder = crate::fixtures::temp("likes");
         let path = folder.join("likes.csv");
-        let _ = std::fs::remove_dir_all(&folder);
-
-        // Without saved numbers, a failed fetch gives nothing.
-        assert_eq!(resolve(&path, || None), None);
-        // A fetch that succeeds is saved, and the folder is created.
-        let fetched = resolve(&path, || Some(live(5, 7))).unwrap();
-        assert_eq!(fetched.numbers("a/b"), Some((5, 7)));
-        // Fresh numbers are used without a fetch.
-        let saved = resolve(&path, || panic!("fresh numbers were fetched again")).unwrap();
+        assert_eq!(Popularity::load(&path), None);
+        live(5, 7).save(&path).unwrap();
+        let saved = Popularity::load(&path).unwrap();
         assert_eq!(saved.numbers("a/b"), Some((5, 7)));
         assert_eq!(saved.numbers("other/repo"), None);
+        assert!(saved.is_fresh());
 
-        // Old numbers are fetched again. They are kept when the fetch fails.
         let old = SystemTime::now() - 2 * MAX_AGE;
         let file = std::fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(old).unwrap();
-        let kept = resolve(&path, || None).unwrap();
+        let kept = Popularity::load(&path).unwrap();
         assert_eq!(kept.numbers("a/b"), Some((5, 7)));
-        assert!(kept.age() >= MAX_AGE);
-        let fresh = resolve(&path, || Some(live(6, 8))).unwrap();
-        assert_eq!(fresh.numbers("a/b"), Some((6, 8)));
-        assert!(Popularity::load(&path).unwrap().is_fresh());
+        assert!(!kept.is_fresh());
 
-        // A file that does not hold numbers counts as no file.
         std::fs::write(&path, "model,likes\na/b,many\n").unwrap();
-        assert_eq!(resolve(&path, || None), None);
+        assert_eq!(Popularity::load(&path), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
-    fn live_numbers_replace_the_likes_and_the_credibility_of_a_model() {
+    fn live_numbers_are_available_without_changing_the_catalogue() {
         let models = "model,family,arch,essential,credibility,likes,category,notes,\
                       one_build_file,data_date\n\
                       a/b,f,moe,,medium,999,stock,,,2026-12-11\n\
                       c/d,f,moe,,low,5,stock,,,2026-12-11\n";
         let builds = format!("{BUILDS}a/b,b.gguf,gguf,1,0,rev1\nc/d,d.gguf,gguf,1,0,rev2\n");
-        let catalogue = Catalogue::from_csv(models, &builds, "engine\n", SUPPORT)
-            .unwrap()
-            .with_popularity(&live(1_000, 6_200_000));
+        let catalogue = Catalogue::from_csv(models, &builds, "engine\n", SUPPORT).unwrap();
+        let live = live(1_000, 6_200_000);
         let [changed, kept] = catalogue.models() else {
             panic!("expected two models");
         };
-        assert_eq!((changed.likes(), changed.is_live()), (1_000, true));
-        assert_eq!(changed.credibility(), Credibility::High);
-        assert_eq!(changed.revision(), "rev1");
-        // A model without live numbers keeps those of the catalogue.
-        assert_eq!((kept.likes(), kept.is_live()), (5, false));
-        assert_eq!(kept.credibility(), Credibility::Low);
-        assert_eq!(kept.data_date(), "2026-12-11");
+        assert_eq!(
+            changed.live_popularity(&live),
+            Some((1_000, Credibility::High))
+        );
+        assert_eq!(
+            (changed.likes(), changed.credibility()),
+            (999, Credibility::Medium)
+        );
+        assert_eq!(kept.live_popularity(&live), None);
     }
 }

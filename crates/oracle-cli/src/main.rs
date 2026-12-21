@@ -143,13 +143,14 @@ fn main() -> ExitCode {
     let matches = Cli::command().color(color).get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     restore_terminal_at_the_end();
-    match commands::run(&cli.command, style::Painter::stdout(cli.color)) {
+    style::init(cli.color);
+    match commands::run(&cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         // The screen or the prompt said what was left undone.
         Err(error) if error.is::<terminal::Interrupted>() => ExitCode::from(130),
         Err(error) => {
-            let paint = style::Painter::stderr(cli.color);
-            let mut text = format!("{} {error}", paint.paint(style::Style::RED, "error:"));
+            let label = style::paint_stderr(cli.color, style::Style::RED, "error:");
+            let mut text = format!("{label} {error}");
             for cause in format::causes(&*error) {
                 text.push_str(&format!("\n  caused by: {cause}"));
             }
@@ -239,8 +240,6 @@ mod tests {
 mod fixtures {
     pub(crate) use oracle_core::fixtures::{FILES, catalogue, temp};
 
-    use crate::style::Painter;
-
     pub(crate) fn env(
         vars: &'static [(&'static str, &'static str)],
     ) -> impl Fn(&str) -> Option<String> {
@@ -249,9 +248,5 @@ mod fixtures {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).to_owned())
         }
-    }
-
-    pub(crate) fn plain() -> Painter {
-        Painter::stdout(clap::ColorChoice::Never)
     }
 }

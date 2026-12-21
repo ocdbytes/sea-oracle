@@ -2,7 +2,8 @@
 
 Checks the downloaded files again, at any later time. It compares every file
 of the record `installed.csv` in the download location with its recorded size
-and SHA-256. It only reads: it does not change or remove a file.
+and SHA-256. Without `--repair` it only reads: it does not change or remove a
+file.
 
 ```text
 Location  ~/.sea-oracle/models
@@ -24,17 +25,32 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
 |---|---|
 | `verified` | The file has the recorded SHA-256. |
 | `size only` | The file has the recorded size. The record has no SHA-256 for it, because its download did not finish. |
-| `missing`, `wrong size`, `wrong SHA-256` | The file failed. The command ends with exit code 1. |
-| `cannot be read` | The file is there and cannot be read. The line gives the reason, and the other files are still checked. |
+| `missing`, `wrong size`, `wrong SHA-256` | The file failed. Without repair, the command ends with exit code 1. |
+| `cannot be read` | The file could not be read. The line gives the reason, and the other files are still checked. The command ends with exit code 1. |
 
 The command also ends with exit code 1 when the location is not there, or is
 a file. When another command writes to the location while files fail, it
 says so: run `verify` again when that command ends.
 
-After a failure, delete each file that has a wrong size or SHA-256, and run
-the `download` command that the message names, with the `--dir` of the
-location. `download` skips a file that is there with the
-right size, so it does not replace a file with a wrong SHA-256 by itself.
+## Repair
+
+```sh
+sea-oracle verify --repair --dir /path/to/models
+```
+
+Repair lists the missing files and files with a wrong size or SHA-256, then
+asks before fetching them. It uses each file's recorded Hugging Face revision,
+not the newest one. There is no need to delete a damaged file: it stays in
+place until the replacement has passed its checks. The disk needs room to
+stage the replacement alongside the old file.
+
+If a failed file has no recorded SHA-256, repair fetches it from scratch,
+checks its size, and records the SHA-256 of the new copy for future checks.
+Files that pass by size alone are left alone. Repair also leaves unreadable
+files alone; address the access or disk error shown for those files.
+
+Use `--yes` in a script. The command exits with code 1 if you decline or
+any failures remain. Gated repositories may need `--with-hf-token`.
 
 ## Options
 
@@ -42,6 +58,9 @@ right size, so it does not replace a file with a wrong SHA-256 by itself.
 |---|---|
 | `--dir PATH` | Location of the downloads. Default: `~/.sea-oracle/models`. |
 | `--disk [NAME]` | The folder `sea-oracle/models` on an attached disk, in place of `--dir`. See [An attached disk](download.md#an-attached-disk). |
+| `--repair` | Offer to fetch missing or damaged files at their recorded revisions. |
+| `--yes` | Repair without asking for confirmation. Requires `--repair`. |
+| `--with-hf-token` | Use `HF_TOKEN` or your Hugging Face login for gated repos. If neither is available, ask for the token. Requires `--repair`. |
 
 ## Notes
 

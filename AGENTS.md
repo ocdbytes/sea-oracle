@@ -40,20 +40,20 @@ The code is a Cargo workspace with two crates.
 
 `crates/oracle-core` holds the logic and does no printing:
 
-| File | Content |
+| File or folder | Content |
 |---|---|
-| `catalogue.rs` | Loads the five CSV files |
-| `hardware.rs` | Describes and detects a machine and its attached disks |
+| `catalogue/` | Loads the five CSV files. `model.rs`, `build.rs` and `engine.rs` hold what a row becomes. |
+| `hardware/` | Describes a machine, and detects its memory (`macos.rs`, `linux.rs`) and its attached disks (`disk.rs`) |
 | `fit.rs` | Decides which builds the machine can run |
 | `store.rs` | Saves that result, with the device |
 | `select.rs` | Joins the saved builds with the catalogue into the candidates a user picks from |
-| `download.rs` | Fetches the files of builds and checks them |
+| `download/` | Fetches the files of builds, with `curl` (`http.rs`) or from a torrent (`torrent.rs`), and checks them (`accept.rs`, `check.rs`) |
 | `hub.rs` | The addresses of Hugging Face and the access token |
 | `curl.rs` | Runs `curl`, which makes every HTTP request |
 | `mirror.rs` | Asks the torrent index for the torrents of repos |
-| `torrent.rs` | The BitTorrent client: fetches files of a torrent, seeds files where they are on disk, and keeps the torrent file of a repo. The only file that uses `librqbit`, `tokio` and `anyhow`. |
-| `installed.rs` | The record of the downloaded files of a location |
-| `update.rs` | Compares that record with the files on Hugging Face now |
+| `torrent/` | The BitTorrent client: fetches files of a torrent (`fetch.rs`), seeds files where they are on disk (`seed.rs`), and keeps the torrent file of a repo (`keep.rs`). The only folder that uses `librqbit`, `tokio` and `anyhow`. |
+| `installed/` | The record of the downloaded files of a location, and its lock (`lock.rs`) |
+| `update/` | Compares that record (`compare.rs`) with the files on Hugging Face now (`listing.rs`) |
 | `popularity.rs` | Reads the current likes from Hugging Face for the selection screen |
 
 `crates/oracle-cli` builds the `sea-oracle` binary. Each command has its own
@@ -78,13 +78,19 @@ A command does not import from another command.
 Rules:
 
 - **A rule goes into `oracle-core`, and its output into `oracle-cli`.**
+- **One file has one job.** A module with several jobs is a folder, and
+  each file of it has one job. Two ways to do the same thing are two
+  files of one folder, as `download/http.rs` and `download/torrent.rs`.
+  `mod.rs` re-exports what other modules use, so they import from the
+  folder (`crate::download::Transfer`) and not from a file of it. A test
+  is in the file of the code that it tests.
 - **The rules are specified in `models.md`:** the memory rules in section 12,
   and the rules of `download`, `verify`, `update` and `seed` in section 13.
   When you change a rule in the core crate, change that section too.
 - **The user guide is in `docs`,** with one page per command. When you change
   the options or the output of a command, or `install.sh`, change the page in
   `docs`, and not the README.
-- **Style every piece of output through `Painter`** in `src/style.rs`, so that
+- **Style every piece of output through `paint`** in `src/style.rs`, so that
   the colour rules apply to it.
 - **Print with `outln!` and `out!`, and not with `println!`,** so that the
   program ends as `SIGPIPE` ends other programs, quietly and with exit code
@@ -126,7 +132,7 @@ Rules:
   and for SIGTERM and SIGHUP.
 - **A torrent is only a transport.** Data from a torrent gets the name of a
   file only through `download::accept`, which checks the SHA-256 of the
-  catalogue or the record. Keep every use of `librqbit` in `torrent.rs`.
+  catalogue or the record. Keep every use of `librqbit` in the `torrent` folder.
 - **Tests must not write to the user's files.** When you try a command, set
   `SEA_ORACLE_HOME` to a temporary folder, and pass `--dir` with a temporary
   folder to `download`, `verify`, `update` and `seed`.

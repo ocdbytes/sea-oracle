@@ -500,7 +500,7 @@ Section 9 lists the nine verified publishers and the basis for each.
 | `low` | every other repo |
 
 `sea-oracle` holds the same rule in `Credibility::of`, in
-`crates/oracle-core/src/catalogue.rs`, and applies it to the numbers that
+`crates/oracle-core/src/catalogue/model.rs`, and applies it to the numbers that
 section 13.9 fetches. A test fails when a row of `data/models.csv` has another
 tier than the rule gives. Change this table and the function together.
 
@@ -744,7 +744,7 @@ the publisher and the machine. Write `*` in `publishers` only when the
 engine's documentation says that it loads other people's files of that model.
 When it names specific publishers, list those. Add a row only for what the
 documentation states, and name the document in `source`. A new method name or
-format name also needs a change in `crates/oracle-core/src/catalogue.rs`.
+format name also needs a change in `crates/oracle-core/src/catalogue`.
 
 ## 12. Running a model that is larger than memory
 
@@ -909,12 +909,18 @@ documentation, each with the hardware it names.
 
 ## 13. Downloading
 
-`sea-oracle download` fetches builds from Hugging Face, from the list that
-`sea-oracle analyse` saves. A large file comes by BitTorrent first when a
+`sea-oracle download` fetches builds from Hugging Face. It uses the list
+that `sea-oracle analyse` saves, or assesses this machine on the fly when
+there is no saved list. A large file comes by BitTorrent first when a
 torrent mirror holds it (section 13.11). `sea-oracle verify` checks the
 downloaded files again (section 13.6), and `sea-oracle update` fetches the
 files that changed on Hugging Face (section 13.7). The pages in [`docs`](docs/README.md) show the
 output and the options of each command.
+
+When there is no saved list, `download` uses detected hardware and the
+default memory settings of section 12.3. This assessment does not write a
+saved list or replace custom settings. `analyse` can save an assessment
+and is the way to supply memory sizes manually.
 
 ### 13.1 The saved list
 
@@ -951,7 +957,7 @@ asks for `sea-oracle analyse` otherwise.
 | `ram_gib`, `vram_gib` | System memory, and the memory of all GPUs together |
 | `shared_memory` | `yes` when CPU and GPU share one memory pool |
 | `reserve_gib`, `gpu_reserve_gib`, `context_gib` | The reserves of section 12.3 that were in use |
-| `memory_detected` | `no` when `--ram`, `--vram` or `--shared` replaced a detected value with another one, by the rule of the device check below; a value that an option gives again counts as detected |
+| `memory_detected` | `no` when `--ram`, `--vram` or `--shared` was given |
 
 | Column | Meaning |
 |---|---|
@@ -988,7 +994,7 @@ Every model of the catalogue can be downloaded:
 | `--essential` | The first build of each essential model that runs |
 | `--supported` | The first build of each model that runs |
 | `--all` | The first build of every model, also of those that do not run |
-| none of the three | Opens the selection screen, with `--essential` selected at the start |
+| none of the three | Opens the selection screen with no builds selected, unless reviewing a stopped download |
 
 `--usecase` limits each of these to one kind of model:
 
@@ -1004,8 +1010,8 @@ The screen has four parts:
 
 | Part | Content |
 |---|---|
-| Header | The device of the saved list, the download location with its free space, the number and total size of the selected builds, and the use case |
-| List | Every build, in three groups: `Essential models that run`, `Other models that run` and `Models that do not run`. The keys `e`, `s` and `a` select in the first group, the first two, or all three: one build of each model, the first one, which fits best. Each heading counts the selected builds of its group. |
+| Header | The device, the download location with its free space, the selection totals and hidden count, the use case, and the search and memory filters |
+| List | Shown builds, in three groups: `Essential models that run`, `Other models that run` and `Models that do not run`. Each heading counts selected shown builds. |
 | Details | The build under the cursor: the repo id, the file with its format, file count and size, how it runs with its memory and engines, the model's category and likes with their source (section 13.9), and its credibility and publisher status |
 | Keys | The keys of the table below |
 
@@ -1020,11 +1026,13 @@ above the cursor, and no empty rows below the end of the list.
 |---|---|
 | Up, Down, PageUp, PageDown, Home, End | Move through the list. `k`, `j`, `g` and `G` also work. |
 | Space | Select or deselect the build under the cursor |
-| `e`, `s`, `a` | Replace the selection with the essential, supported or all preset |
-| `n` | Deselect everything |
-| `u` | Show the next use case. Builds that leave the list are deselected. |
+| `e`, `s`, `a` | Apply the essential, supported or all preset to shown builds, selecting the first shown build of each eligible model. Hidden selections stay. |
+| `n` | Deselect everything, including hidden selections |
+| `u` | Show the next use case. Builds outside that use case are deselected. |
+| `/` | Search repo ids, build names and files as you type, without regard to case. Enter keeps the filter, Esc cancels, and an empty search clears it. |
+| `f` | Toggle showing only builds that fit natively in memory. Like search, it does not remove existing selections. |
 | `l` | Edit the download location. Enter accepts, Esc cancels. A leading `~` is the home folder. |
-| Enter | Download the selection |
+| Enter | Review the selection |
 | `q` or Esc | Leave without a download |
 | Ctrl-C | Stop the command, also while the location is edited. It exits with code 130, as Ctrl-C does at a prompt and on the live screen. |
 
@@ -1036,6 +1044,13 @@ shows it in red until the next key, so the selection is not lost. Before
 that, the line says `more than the free space` when the size of the
 selection is larger than the free space, without a look at the files that
 are already there.
+
+The review shows the selected builds, location, estimated bytes still to
+write, gated repos and the transport, including any uploads to peers. It
+asks before starting unless `--yes` was given. Declining returns to the
+picker with the same choices. For a successful download, the command
+prints local model paths and a launch command where supported; it does
+not load the files.
 
 ### 13.4 How a file is fetched
 
@@ -1091,13 +1106,13 @@ are already there.
   space that the file occupies is counted and not its length, because the
   torrent client gives a file its full length before the data arrives.
   `update` makes a check of its own (section 13.7).
-- **One command at a time.** `download` and `update` lock the file `.lock`
-  of the location while they fetch, and read the record again under the
-  lock. A second command that writes to the same location stops with a
+- **One command at a time.** `download`, `update` and `verify --repair` lock
+  `.lock` in the location while they fetch, and read the record again under
+  the lock. A second command that writes to the same location stops with a
   message. Two commands would each save their own copy of the record, and
   the rows of one would be lost. The system releases the lock when the
   command ends in any way. On a file system without locks, the location is
-  used without one. `verify` only reads and takes no lock. When it finds a
+  used without one. `verify` without `--repair` only reads. When it finds a
   problem while another command holds the lock, it says so, because
   `download` would then refuse the location. `seed` reads its files without
   the lock, and takes it only to write the torrent file of a repo.
@@ -1119,13 +1134,16 @@ are already there.
   when no file failed. A run without a preset
   looks for that file first, in the location of the options and, without
   `--dir` and `--disk`, in the location of the last download. When it is
-  there, the command names the builds and asks whether to continue. The
+  there, the command names the builds and asks whether to review them. The
   answer is `y`, `yes`, `n` or `no` in any case, or an empty line for yes;
   another answer is asked again, and the end of the input ends the command
   without an answer. With yes or `--yes`, these builds are the selection and
-  the selection screen does not open. They are continued also when the
-  saved list no longer holds them, as after `analyse` with other options.
-  With no, the file is written without a build, so that the download is not
+  selection screen does not open. The command shows the plan and asks
+  separately before fetching (unless `--yes` was given). Declining the
+  plan leaves the pending download in place. The builds can continue even
+  when the saved list no longer holds them, as after `analyse` with other
+  options.
+  Answering no to the review offer clears the note, so the download is not
   offered again. A run with a preset does not look for it: the same preset
   selects the same builds again. It keeps the builds of another stopped
   download of the location in the file, and leaves them there when it ends.
@@ -1275,11 +1293,17 @@ still checked.
 The command ends with exit code 1 when a file is missing, wrong or not
 readable. `verify`, `update` and `seed` also end with exit code 1 when the
 location is not a folder, so that a path with a typing error or a disk that
-is not attached does not pass as "nothing to check". It only
-reads. To repair, delete a file with a wrong size or SHA-256 and run
-the `download` command that the message names, with the `--dir` of the
-location. `download` skips a file that is there with the
-right size, so it does not replace a file with a wrong SHA-256 by itself.
+is not attached does not pass as "nothing to check". By default, `verify`
+only reads.
+
+`verify --repair` offers to fetch only files that are missing or have the
+wrong size or SHA-256. It does not replace an unreadable file or a file that
+passes by size alone. After confirmation (or `--yes`), it locks the location,
+rechecks the record and failures, and fetches from each file's recorded
+Hugging Face revision. It checks a staged replacement before renaming it over
+the original. A failed file without a recorded SHA-256 is fetched from scratch,
+checked by size, and given a recorded SHA-256 for future checks. Declining repair
+or leaving a failure unresolved returns exit code 1.
 
 The SHA-256 that Hugging Face publishes is the value `lfs.sha256` of its API,
 which is present for the files that the Hub stores with Git LFS. Of the 3,656
@@ -1440,8 +1464,8 @@ gated: they have `gated` in the `notes` column of `data/models.csv`.
 
 `data/models.csv` holds the likes and downloads of the day in its `data_date`
 column. The selection screen shows the likes and the credibility of a model,
-so `sea-oracle download` reads both numbers again from Hugging Face before the
-screen opens.
+so `sea-oracle download` can refresh both numbers from Hugging Face while
+the selection screen is open.
 
 - **Request.** One request per model, without a token, also when
   `--with-hf-token` is given:
@@ -1464,15 +1488,12 @@ screen opens.
   such request. `sea-oracle analyse` sends none either: it orders the models
   with the numbers of `data/models.csv`.
 
-The numbers of a model are taken from the first of these that has them:
-
-1. The saved numbers, when they are younger than one hour. No request is sent.
-2. The answers of Hugging Face. They replace the saved numbers when at least
-   one model was answered.
-3. The saved numbers at any age, when no model was answered.
-4. `data/models.csv`.
-
-A fetch that fails does not stop the command.
+The picker opens with the saved numbers, or the built-in ones when there is
+no entry. A cache younger than an hour sends no request. Otherwise, a
+background request replaces the old cache when at least one model was
+answered. Models not in the refreshed cache use the built-in numbers. A
+failed or cancelled refresh leaves the old cache untouched. A dry run
+does not refresh the cache.
 
 **Basis of the one hour.** Hugging Face allows an address without a login 500
 API requests in a window of 5 minutes and answers 429 above that. Its page
@@ -1695,7 +1716,7 @@ that are asked for. Peers, the trackers of a magnet link and the DHT learn
 the address and the torrent. No token is sent to any of them.
 
 **The client** is the library [`librqbit`](https://crates.io/crates/librqbit)
-9.1, in `crates/oracle-core/src/torrent.rs`. It speaks BitTorrent v1, and it
+9.1, in `crates/oracle-core/src/torrent`. It speaks BitTorrent v1, and it
 reads the v1 part of a hybrid v1 and v2 torrent. It does not use the web
 seed that the magnet links name. It saves no state: the session state and
 the DHT state are turned off.
