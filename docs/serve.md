@@ -145,34 +145,176 @@ opts in to KV quantization. These settings do not specify a context window.
 Do not pass llama.cpp options, including `--ctx-size`, `--api-key-file`, or
 `--lan`.
 
+## Loopback HTTP
+
+Plain HTTP is supported only on `127.0.0.1`. No TLS certificate or CA is
+needed. To connect from another machine, use the SSH forwarding example
+below or one of the [HTTPS setups](#reaching-llamacpp-from-another-machine).
+Oracle does not support binding plain HTTP directly to a LAN address.
+
+### Start the host
+
+This llama.cpp example creates an inference API key without replacing an
+existing key file. If you already have a private API key file, use it instead.
+
+```sh
+API_KEY_FILE="$HOME/.sea-oracle-loopback.key"
+(umask 077; set -C; openssl rand -hex 32 > "$API_KEY_FILE")
+
+sea-oracle serve '/path/to/model.gguf' --install --alias my-local-model \
+  --host 127.0.0.1 --port 8080 --api-key-file "$API_KEY_FILE"
+```
+
+### Connect the client
+
+On the same machine, use `http://127.0.0.1:8080` directly. On another
+machine with SSH access to the host, run this **on the client** and leave
+the SSH session open:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 user@model-host
+```
+
+Replace `user@model-host` with your SSH login. The model server stays on
+the host's loopback address; SSH encrypts traffic between the machines.
+The remote client uses the same HTTP URL, pointing to its own end of the
+tunnel. Copy the API key file over a trusted, encrypted channel and keep
+the client copy readable only by your account.
+
+On the client, check readiness and review the harness setup. Keep only
+the `--client` options you need and adjust `--context-window` if you
+changed the server's per-slot context. If you copied the key to a different
+path, use that path in the first line:
+
+```sh
+API_KEY_FILE="$HOME/.sea-oracle-loopback.key"
+chmod 600 "$API_KEY_FILE"
+SEA_ORACLE_LOCAL_API_KEY=$(cat "$API_KEY_FILE")
+export SEA_ORACLE_LOCAL_API_KEY
+curl --fail http://127.0.0.1:8080/health
+
+sea-oracle serve local setup --transport loopback \
+  --url http://127.0.0.1:8080 --alias my-local-model \
+  --client claude-code --client pi --client omp \
+  --context-window 4096 --dry-run
+```
+
+For unauthenticated Pi or OMP on a trusted single-user machine, omit the
+host's `--api-key-file` and the client key commands, and add
+`--unauthenticated` to client setup. Do not select Claude Code in that mode.
+MLX-LM uses the unauthenticated form with `--engine mlx-lm` on the client
+and does not take `--api-key-file` on the host. See
+[client setup](#configure-claude-code-pi-or-omp-on-the-client) for review
+and launch instructions.
+
 ## Reaching llama.cpp from another machine
 
-Do not expose the service publicly. Pick one of these host setups and keep
-model-server tool execution disabled. The client sends prompts, project
-context and tool results to the selected endpoint; model-generated tool
-calls are handled by the client.
+For direct network access, use one of these HTTPS setups. Do not expose
+the service publicly, and keep model-server tool execution disabled. The
+client sends prompts, project context and tool results to the selected
+endpoint; model-generated tool calls are handled by the client.
 
 ### Private Wi-Fi with TLS
 
-Use a specific RFC1918 address, never `0.0.0.0`. Supply an existing TLS
-certificate with the private IP in its SAN, its private key, and the API key
-file. Restrict both private files to your account. Clients need the public
-CA PEM that validates this certificate, not its private key.
+#### On the host: generate credentials and start the server
+
+Use the host's actual private IPv4 address (RFC1918), not `0.0.0.0`. Clients
+must connect to the same IP: it goes into the server certificate's Subject
+Alternative Name (SAN). If you already have a certificate for that IP,
+its private key, and a public CA PEM clients can use, skip certificate
+generation.
+
+The following commands use `openssl` to create a dedicated local CA, a
+server certificate, and a random inference API key. Choose a new directory
+for the files. OpenSSL asks for a passphrase to protect the CA key, then
+asks for it again to sign the server certificate. The server's own key is
+unencrypted so it can start without prompting.
 
 ```sh
-sea-oracle serve "$GGUF" --install --alias my-local-model \
-  --lan --host "$PRIVATE_IP" --port 8080 \
-  --tls-cert-file "$SERVER_CERT" --tls-key-file "$SERVER_KEY" \
-  --api-key-file "$API_KEY_FILE" \
-  --ctx-size "$TOTAL_CONTEXT" --parallel "$SLOTS" --fit on \
-  --flash-attn auto --cache-type-k q8_0 --cache-type-v q8_0 \
-  --chat-template-file "$TEMPLATE"
+PRIVATE_IP=192.168.1.50  # Replace with the host's private IP.
+TLS_DIR="$HOME/.sea-oracle-wifi"
+CA_CERT="$TLS_DIR/ca.pem"
+SERVER_CERT="$TLS_DIR/server.pem"
+SERVER_KEY="$TLS_DIR/server.key"
+API_KEY_FILE="$TLS_DIR/api-key.txt"
+
+(
+  set -eu
+  umask 077
+  mkdir "$TLS_DIR"
+
+  cat > "$TLS_DIR/openssl.cnf" <<EOF
+[req]
+distinguished_name = dn
+[dn]
+[ca_cert]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[server_cert]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:$PRIVATE_IP
+EOF
+
+  openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 \
+    -subj '/CN=sea-oracle Wi-Fi CA' -config "$TLS_DIR/openssl.cnf" \
+    -extensions ca_cert -keyout "$TLS_DIR/ca.key" -out "$CA_CERT"
+
+  openssl req -new -newkey rsa:3072 -nodes \
+    -subj "/CN=$PRIVATE_IP" -config "$TLS_DIR/openssl.cnf" \
+    -keyout "$SERVER_KEY" -out "$TLS_DIR/server.csr"
+
+  openssl x509 -req -in "$TLS_DIR/server.csr" -sha256 -days 365 \
+    -CA "$CA_CERT" -CAkey "$TLS_DIR/ca.key" -CAcreateserial \
+    -extfile "$TLS_DIR/openssl.cnf" -extensions server_cert \
+    -out "$SERVER_CERT"
+
+  openssl rand -hex -out "$API_KEY_FILE" 32
+)
 ```
 
-The context, cache, fitting and template flags are examples, not required
-network settings or recommendations for all models. From the client, check
-`curl --fail --cacert "$CA_CERT" "https://$PRIVATE_IP:8080/health"`.
-Do not bypass TLS verification.
+```sh
+sea-oracle serve '/path/to/model.gguf' --install --alias my-local-model \
+  --lan --host "$PRIVATE_IP" --port 8080 \
+  --tls-cert-file "$SERVER_CERT" --tls-key-file "$SERVER_KEY" \
+  --api-key-file "$API_KEY_FILE"
+```
+
+Keep both private keys and the API key file restricted to your account.
+The server does not need `ca.key` to run; keep it in secure storage for
+signing replacements. If the host IP changes or the server certificate
+expires, issue a new server certificate and restart. Clients can keep
+using the same `ca.pem` if you sign the replacement with the same CA.
+
+#### On the client: trust the CA and load the API key
+
+Set the host IP and create a private directory on the client:
+
+```sh
+PRIVATE_IP=192.168.1.50  # Use the same IP as on the host.
+TLS_DIR="$HOME/.sea-oracle-wifi"
+CA_CERT="$TLS_DIR/ca.pem"
+API_KEY_FILE="$TLS_DIR/api-key.txt"
+mkdir -m 700 "$TLS_DIR"
+```
+
+Copy `ca.pem` and `api-key.txt` from the host into that directory over a
+trusted, encrypted channel. Do not copy `ca.key` or `server.key`. The API
+key is the shared inference credential; no client TLS certificate or key
+is needed. Then run:
+
+```sh
+chmod 600 "$API_KEY_FILE"
+SEA_ORACLE_LOCAL_API_KEY=$(cat "$API_KEY_FILE")
+export SEA_ORACLE_LOCAL_API_KEY
+curl --fail --cacert "$CA_CERT" "https://$PRIVATE_IP:8080/health"
+```
+
+Do not bypass TLS verification. Continue with [client setup](#configure-claude-code-pi-or-omp-on-the-client)
+in the same shell; the key is needed when you launch the harness, not for
+the health check.
 
 ### Tailscale HTTPS
 
@@ -187,7 +329,8 @@ tailscale serve status
 Set `TAILNET_URL` to the exact HTTPS origin shown in `tailscale serve status`.
 Serve forwards the incoming Host header; `--tailscale-url` lets llama.cpp
 accept that one tailnet origin while remaining on loopback HTTP. It requires
-an API key file. Leave `--lan` and the TLS flags unset.
+an API key file. Tailscale handles the HTTPS certificate, so there is no
+local CA to generate or copy. Leave `--lan` and the TLS flags unset.
 
 ```sh
 sea-oracle serve "$GGUF" --install --alias my-local-model \
@@ -207,20 +350,24 @@ Set `--context-window` to the usable **per-slot** window, and optionally
 `--max-output-tokens` (default 1024, must be less than the context). Use the
 same alias as on the server.
 
+This Wi-Fi example uses the default llama.cpp context and one slot. Keep
+only the `--client` options you need:
+
 ```sh
-sea-oracle serve local setup --transport tailscale \
-  --url 'https://host.example.ts.net' --alias my-local-model \
-  --client claude-code --client pi --client omp \
-  --context-window "$PER_SLOT_CONTEXT" --dry-run
+sea-oracle serve local setup --transport wifi \
+  --url "https://$PRIVATE_IP:8080" --ca-cert "$CA_CERT" \
+  --alias my-local-model --client claude-code --client pi --client omp \
+  --context-window 4096 --dry-run
 ```
 
-For Wi-Fi use `--transport wifi --url "https://$PRIVATE_IP:8080" --ca-cert
-"$CA_CERT"`; for a single machine use `--transport loopback --url
-http://127.0.0.1:8080`. By default launches reference the environment
-variable `SEA_ORACLE_LOCAL_API_KEY`; choose a different name with
-`--token-env NAME`. Setup does not read or store its value. `--unauthenticated`
-is allowed only on loopback for Pi and OMP. For MLX-LM, use `--engine mlx-lm`
-and `--unauthenticated` on loopback, not Claude Code.
+For Tailscale, use `--transport tailscale --url 'https://host.example.ts.net'`
+with the origin from the host. For HTTP on one machine or through SSH,
+use the [loopback setup](#loopback-http). Omit `--ca-cert` for both.
+By default launches reference the environment variable
+`SEA_ORACLE_LOCAL_API_KEY`; choose a different name with `--token-env NAME`.
+Setup does not read or store its value. `--unauthenticated` is allowed only
+on loopback for Pi and OMP. For MLX-LM, use `--engine mlx-lm` and
+`--unauthenticated` on loopback, not Claude Code.
 
 Remove `--dry-run` to approve the review in an interactive terminal. Only
 selected harness files are changed; default models, login, permissions,

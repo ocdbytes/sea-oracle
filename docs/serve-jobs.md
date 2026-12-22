@@ -21,11 +21,14 @@ not start it or enable login startup. Names use 1–64 lowercase ASCII letters,
 digits, hyphens or underscores and must start with a letter or digit. For a
 model directory named `job`, use `sea-oracle serve ./job` for foreground use.
 
-A job uses the [foreground serving options](serve.md), including loopback by
-default and explicit authentication/TLS requirements for supported network
-setups. `--install` or `--install latest` runs only at approved creation or
-update. The chosen engine is then fixed to the job. Starting or restarting
-never upgrades the engine, fetches a model, or falls back to another binary.
+A job uses the [foreground serving options](serve.md), including
+[loopback HTTP](serve.md#loopback-http) by default and explicit
+authentication/TLS requirements for supported network setups. For Wi-Fi, follow
+the [host and client TLS setup](serve.md#private-wi-fi-with-tls)
+and pass the same network and credential flags to `serve job create`.
+`--install` or `--install latest` runs only at approved creation or update.
+The chosen engine is then fixed to the job. Starting or restarting never
+upgrades the engine, fetches a model, or falls back to another binary.
 If the saved engine was replaced, reselect it explicitly on update. An API
 key stays in its private input file, not in a job definition or service
 arguments. Restart after rotating the key.
